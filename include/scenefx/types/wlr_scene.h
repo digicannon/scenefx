@@ -487,6 +487,13 @@ void wlr_scene_set_color_manager_v1(struct wlr_scene *scene, struct wlr_color_ma
 struct wlr_scene_tree *wlr_scene_tree_create(struct wlr_scene_tree *parent);
 
 /**
+ * Cut the tree's children to a box, in the tree's coordinates. They are drawn,
+ * hide what's below them and take input only inside it. A NULL or empty box
+ * cuts nothing.
+ */
+void wlr_scene_tree_set_clip(struct wlr_scene_tree *tree, const struct wlr_box *clip);
+
+/**
  * Add a node displaying a single surface to the scene-graph.
  *
  * The child sub-surfaces are ignored. See wlr_scene_subsurface_tree_create()

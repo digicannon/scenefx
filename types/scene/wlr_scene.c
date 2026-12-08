@@ -313,6 +313,63 @@ struct wlr_scene_tree *wlr_scene_tree_create(struct wlr_scene_tree *parent) {
 	return tree;
 }
 
+/**
+ * A tree's clip, kept as an addon so that wlr_scene_tree keeps the layout
+ * wlroots' own scene code expects.
+ */
+struct scene_tree_clip {
+	struct wlr_addon addon;
+	struct wlr_box box;
+};
+
+static void scene_tree_clip_destroy(struct wlr_addon *addon) {
+	struct scene_tree_clip *clip = wl_container_of(addon, clip, addon);
+	wlr_addon_finish(&clip->addon);
+	free(clip);
+}
+
+static const struct wlr_addon_interface scene_tree_clip_impl = {
+	.name = "wlr_scene_tree_clip",
+	.destroy = scene_tree_clip_destroy,
+};
+
+static struct scene_tree_clip *scene_tree_clip_get(struct wlr_scene_tree *tree) {
+	struct wlr_addon *addon = wlr_addon_find(&tree->node.addons, tree, &scene_tree_clip_impl);
+	if (addon == NULL) {
+		return NULL;
+	}
+	struct scene_tree_clip *clip = wl_container_of(addon, clip, addon);
+	return clip;
+}
+
+/**
+ * Whether the clips of the trees a node at lx, ly is in cut it, and if so, to
+ * where, in layout coordinates.
+ */
+static bool scene_node_clip(struct wlr_scene_node *node, int lx, int ly, struct wlr_box *clip) {
+	bool clipped = false;
+	for (; node->parent != NULL; node = &node->parent->node) {
+		lx -= node->x;
+		ly -= node->y;
+		struct scene_tree_clip *found = scene_tree_clip_get(node->parent);
+		if (found == NULL || wlr_box_empty(&found->box)) {
+			continue;
+		}
+
+		struct wlr_box tree_clip = found->box;
+
+		tree_clip.x += lx;
+		tree_clip.y += ly;
+		if (!clipped) {
+			*clip = tree_clip;
+		} else if (!wlr_box_intersection(clip, clip, &tree_clip)) {
+			*clip = (struct wlr_box){0};
+		}
+		clipped = true;
+	}
+	return clipped;
+}
+
 typedef bool (*scene_node_box_iterator_func_t)(struct wlr_scene_node *node,
 	int sx, int sy, void *data);
 
@@ -768,10 +825,21 @@ static bool scene_node_update_iterator(struct wlr_scene_node *node,
 	pixman_region32_intersect_rect(&node->visible, &node->visible,
 		lx, ly, box.width, box.height);
 
+	struct wlr_box clip;
+	bool clipped = scene_node_clip(node, lx, ly, &clip);
+	if (clipped) {
+		pixman_region32_intersect_rect(&node->visible, &node->visible,
+			clip.x, clip.y, clip.width, clip.height);
+	}
+
 	if (data->calculate_visibility) {
 		pixman_region32_t opaque;
 		pixman_region32_init(&opaque);
 		scene_node_opaque_region(node, lx, ly, &opaque);
+		if (clipped) {
+			pixman_region32_intersect_rect(&opaque, &opaque,
+				clip.x, clip.y, clip.width, clip.height);
+		}
 		pixman_region32_subtract(data->visible, data->visible, &opaque);
 		pixman_region32_fini(&opaque);
 	}
@@ -1863,6 +1931,30 @@ void wlr_scene_node_set_position(struct wlr_scene_node *node, int x, int y) {
 	scene_node_update(node, NULL);
 }
 
+void wlr_scene_tree_set_clip(struct wlr_scene_tree *tree, const struct wlr_box *clip) {
+	struct wlr_box box = {0};
+	if (clip != NULL && !wlr_box_empty(clip)) {
+		box = *clip;
+	}
+
+	struct scene_tree_clip *tree_clip = scene_tree_clip_get(tree);
+	struct wlr_box old = tree_clip != NULL ? tree_clip->box : (struct wlr_box){0};
+	if (wlr_box_equal(&old, &box)) {
+		return;
+	}
+
+	if (tree_clip == NULL) {
+		tree_clip = calloc(1, sizeof(*tree_clip));
+		if (tree_clip == NULL) {
+			return;
+		}
+		wlr_addon_init(&tree_clip->addon, &tree->node.addons, tree, &scene_tree_clip_impl);
+	}
+
+	tree_clip->box = box;
+	scene_node_update(&tree->node, NULL);
+}
+
 void wlr_scene_node_place_above(struct wlr_scene_node *node,
 		struct wlr_scene_node *sibling) {
 	assert(node != sibling);
@@ -1997,6 +2089,12 @@ static bool scene_node_at_iterator(struct wlr_scene_node *node,
 
 	double rx = at_data->lx - lx;
 	double ry = at_data->ly - ly;
+
+	struct wlr_box clip;
+	if (scene_node_clip(node, lx, ly, &clip) &&
+			!wlr_box_contains_point(&clip, at_data->lx, at_data->ly)) {
+		return false;
+	}
 
 	if (node->type == WLR_SCENE_NODE_BUFFER) {
 		struct wlr_scene_buffer *scene_buffer = wlr_scene_buffer_from_node(node);
