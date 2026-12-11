@@ -832,6 +832,23 @@ static bool scene_node_update_iterator(struct wlr_scene_node *node,
 			clip.x, clip.y, clip.width, clip.height);
 	}
 
+	// A blur is neither drawn nor computed inside its clipped region, but for
+	// the region's rounded corners
+	if (node->type == WLR_SCENE_NODE_BLUR) {
+		struct wlr_scene_blur *blur = wlr_scene_blur_from_node(node);
+		struct wlr_box area = blur->clipped_region.area;
+		if (!wlr_box_empty(&area)) {
+			pixman_region32_t inside;
+			pixman_region32_init_rect(&inside, lx + area.x, ly + area.y, area.width, area.height);
+			pixman_region32_t corners = create_corner_location_region(blur->clipped_region.corners,
+				lx + area.x, ly + area.y, area.width, area.height);
+			pixman_region32_subtract(&inside, &inside, &corners);
+			pixman_region32_subtract(&node->visible, &node->visible, &inside);
+			pixman_region32_fini(&corners);
+			pixman_region32_fini(&inside);
+		}
+	}
+
 	if (data->calculate_visibility) {
 		pixman_region32_t opaque;
 		pixman_region32_init(&opaque);
@@ -2426,6 +2443,16 @@ static void scene_entry_render(struct render_list_entry *entry, const struct ren
 		struct fx_corner_radii blur_corners = blur->corners;
 		fx_corner_radii_transform(node_transform, &blur_corners);
 
+		struct wlr_box blur_clipped_region_box = blur->clipped_region.area;
+		struct fx_corner_radii blur_clipped_corners = blur->clipped_region.corners;
+
+		// Node relative -> Root relative
+		blur_clipped_region_box.x += x;
+		blur_clipped_region_box.y += y;
+
+		transform_output_box(&blur_clipped_region_box, data);
+		fx_corner_radii_transform(node_transform, &blur_clipped_corners);
+
 		struct fx_render_blur_pass_options blur_options = {
 			.tex_options = {
 				.base = (struct wlr_render_texture_options) {
@@ -2441,6 +2468,10 @@ static void scene_entry_render(struct render_list_entry *entry, const struct ren
 				.clip_box = &dst_box,
 				.corners = fx_corner_radii_scale(blur_corners, data->scale),
 				.discard_transparent = false,
+			},
+			.clipped_region = {
+				.area = blur_clipped_region_box,
+				.corners = fx_corner_radii_scale(blur_clipped_corners, data->scale),
 			},
 			.use_optimized_blur = blur->should_only_blur_bottom_layer,
 			.blur_data = &scene->blur_data,
