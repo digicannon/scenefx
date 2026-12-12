@@ -270,6 +270,10 @@ bool link_tex_program(struct tex_shader *shader, enum fx_tex_shader_source sourc
 	shader->effects.clip_radius.bottom_left = glGetUniformLocation(prog, "clip_radius_bottom_left");
 	shader->effects.clip_radius.bottom_right = glGetUniformLocation(prog, "clip_radius_bottom_right");
 
+	shader->effects.lens = glGetUniformLocation(prog, "lens");
+	shader->effects.lens_tint = glGetUniformLocation(prog, "lens_tint");
+	shader->effects.lens_light = glGetUniformLocation(prog, "lens_light");
+
 	return true;
 }
 

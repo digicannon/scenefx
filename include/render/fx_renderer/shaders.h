@@ -113,6 +113,10 @@ struct tex_shader {
 		GLint clip_size;
 		GLint clip_position;
 		struct shader_corner_radii clip_radius;
+
+		GLint lens;
+		GLint lens_tint;
+		GLint lens_light;
 	} effects;
 };
 

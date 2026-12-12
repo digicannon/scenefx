@@ -43,28 +43,72 @@ uniform float clip_radius_top_left;
 uniform float clip_radius_top_right;
 uniform float clip_radius_bottom_left;
 uniform float clip_radius_bottom_right;
+
+// The lens's depth, 0 for no lens, strength, dispersion and rim, as in fx_lens
+uniform vec4 lens;
+uniform vec4 lens_tint;
+// The way to the light
+uniform vec2 lens_light;
 #endif
 
 uniform bool discard_transparent;
 uniform float ignore_alpha_threshold;
 
-vec4 sample_texture() {
+vec4 sample_texture(vec2 coord) {
 #if SOURCE == SOURCE_TEXTURE_RGBA || SOURCE == SOURCE_TEXTURE_EXTERNAL
-	return texture2D(tex, v_texcoord);
+	return texture2D(tex, coord);
 #elif SOURCE == SOURCE_TEXTURE_RGBX
-	return vec4(texture2D(tex, v_texcoord).rgb, 1.0);
+	return vec4(texture2D(tex, coord).rgb, 1.0);
 #endif
 }
 
 #if EFFECTS
 float corner_alpha(vec2 size, vec2 position, bool is_cutout,
 		float radius_tl, float radius_tr, float radius_bl, float radius_br);
+float get_dist(vec2 q, float radius);
+
+// The way to the box's nearest edge in xy, and the distance past it in z
+vec3 box_edge(float least_radius) {
+	vec2 p = gl_FragCoord.xy - position - size * 0.5;
+	float radius = max(least_radius, p.y < 0.0
+		? (p.x < 0.0 ? radius_top_left : radius_top_right)
+		: (p.x < 0.0 ? radius_bottom_left : radius_bottom_right));
+	vec2 d = abs(p) - size * 0.5 + radius;
+	vec2 way = min(d.x, d.y) > 0.0 ? normalize(d) : vec2(d.x > d.y, d.x <= d.y);
+	return vec3(way * sign(p), get_dist(d, radius));
+}
+
+vec4 sample_lens() {
+	// Bent around corners at least as round as the lens is deep, so that it has
+	// no crease in them
+	vec3 edge = box_edge(lens.x);
+	float steep = clamp(1.0 + edge.z / lens.x, 0.0, 1.0);
+	// The slope of a rim as round as a circle. The texture covers the buffer
+	vec2 offset = -edge.xy * lens.y * (1.0 - sqrt(1.0 - steep * steep))
+		* v_texcoord / gl_FragCoord.xy;
+	vec4 color = sample_texture(v_texcoord + offset);
+	color.r = sample_texture(v_texcoord + offset * (1.0 + lens.z)).r;
+	color.b = sample_texture(v_texcoord + offset * (1.0 - lens.z)).b;
+	color = lens_tint + color * (1.0 - lens_tint.a);
+
+	// The edges facing the light catch the most of it, then those opposite, from
+	// inside: in a line at the edge, and fading in from it
+	vec3 rim = box_edge(0.0);
+	float facing = dot(rim.xy, normalize(lens_light));
+	float lit = lens.w * (0.25 + 0.75 * facing * facing) * (0.8 + 0.2 * facing)
+		* (smoothstep(-2.0, -0.5, rim.z) + 0.4 * steep * steep);
+	return vec4(mix(color.rgb, vec3(color.a), min(lit, 1.0)), color.a);
+}
 #endif
 
 void main() {
-	vec4 color = sample_texture();
+	vec4 color = sample_texture(v_texcoord);
 
 #if EFFECTS
+	if (lens.x > 0.0) {
+		color = sample_lens();
+	}
+
 	float quad_corner_alpha = corner_alpha(
 		size - 0.5,
 		position + 0.25,

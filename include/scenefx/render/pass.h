@@ -9,6 +9,7 @@
 #include "render/egl.h"
 #include "types/fx/clipped_region.h"
 #include "scenefx/types/fx/gradient.h"
+#include "scenefx/types/fx/lens.h"
 #include "scenefx/types/wlr_scene.h"
 
 struct fx_gles_render_pass {
@@ -39,6 +40,11 @@ struct fx_render_texture_options {
 	/* Pixels whose alpha is at or below this value are discarded when
 	 * discard_transparent is set, and are ignored otherwise. */
 	float ignore_alpha_threshold;
+
+	/* In buffer pixels, with lens_light the way to the light. Only for a
+	 * texture that covers the buffer, its shape clip_box and corners. */
+	struct fx_lens lens;
+	float lens_light[2];
 };
 
 struct fx_render_rect_options {

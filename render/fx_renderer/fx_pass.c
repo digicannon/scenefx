@@ -360,7 +360,8 @@ void fx_render_pass_add_texture(struct fx_gles_render_pass *pass,
 	struct tex_shader *shader = NULL;
 
 	bool use_effects = !fx_corner_fradii_is_empty(&fx_options->corners)
-		|| clipped_fregion_is_valid(&fx_options->clipped_region);
+		|| clipped_fregion_is_valid(&fx_options->clipped_region)
+		|| fx_options->lens.depth > 0.0f;
 	switch (texture->target) {
 	case GL_TEXTURE_2D:
 		if (texture->has_alpha) {
@@ -492,6 +493,11 @@ void fx_render_pass_add_texture(struct fx_gles_render_pass *pass,
 		glUniform2f(shader->effects.clip_size, clipped_region_box.width, clipped_region_box.height);
 		glUniform2f(shader->effects.clip_position, clipped_region_box.x, clipped_region_box.y);
 		uniform_corner_radii_set(&shader->effects.clip_radius, &clipped_region_corners);
+
+		const struct fx_lens *lens = &fx_options->lens;
+		glUniform4f(shader->effects.lens, lens->depth, lens->strength, lens->dispersion, lens->rim);
+		glUniform4fv(shader->effects.lens_tint, 1, lens->tint);
+		glUniform2fv(shader->effects.lens_light, 1, fx_options->lens_light);
 	}
 
 	set_proj_matrix(shader->proj, pass->projection_matrix, &dst_box);
@@ -1127,12 +1133,21 @@ void fx_render_pass_add_blur(struct fx_gles_render_pass *pass,
 
 	const bool has_strength = fx_options->blur_strength < 1.0;
 	struct fx_framebuffer *buffer = pass->fx_offscreen_buffers->optimized_blur_buffer;
+
+	// What is read of what is below: through a lens, from further in
+	pixman_region32_t seen;
+	pixman_region32_init(&seen);
+	const struct wlr_box *box = tex_options->clip_box;
+	wlr_region_expand(&seen, tex_options->base.clip, fx_lens_reach(&tex_options->lens));
+	pixman_region32_intersect_rect(&seen, &seen, box->x, box->y, box->width, box->height);
+
 	TRACY_ZONE_TEXT_f("Use Optimized Blur: %d", fx_options->use_optimized_blur);
 	TRACY_ZONE_TEXT_f("Optimized Blur Successfully Used: %d",
 			buffer && fx_options->use_optimized_blur);
 	if (!fx_options->use_optimized_blur || has_strength) {
 		// Render the blur into its own buffer
 		struct fx_render_blur_pass_options blur_options = *fx_options;
+		blur_options.tex_options.base.clip = &seen;
 		if (fx_options->use_optimized_blur && has_strength) {
 			// Re-blur the saved non-blurred version of the optimized blur.
 			// Isn't as efficient as just using the optimized blur buffer
@@ -1142,6 +1157,12 @@ void fx_render_pass_add_blur(struct fx_gles_render_pass *pass,
 		}
 		buffer = get_main_buffer_blur(pass, &blur_options);
 	}
+	if (!buffer && tex_options->lens.depth > 0.0f) {
+		// Clear glass: the lens reads what is below it, unblurred, from a copy
+		buffer = pass->fx_offscreen_buffers->effects_buffer;
+		fx_render_pass_read_to_buffer(pass, &seen, buffer, pass->buffer);
+	}
+	pixman_region32_fini(&seen);
 	if (!buffer) {
 		goto finish;
 	}

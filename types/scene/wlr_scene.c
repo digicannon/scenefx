@@ -1395,6 +1395,15 @@ void wlr_scene_blur_set_clipped_region(struct wlr_scene_blur *blur,
 	scene_node_update(&blur->node, NULL);
 }
 
+void wlr_scene_blur_set_lens(struct wlr_scene_blur *blur, struct fx_lens lens) {
+	if (memcmp(&blur->lens, &lens, sizeof(lens)) == 0) {
+		return;
+	}
+
+	blur->lens = lens;
+	scene_node_update(&blur->node, NULL);
+}
+
 void wlr_scene_set_blur_data(struct wlr_scene *scene, int num_passes,
 		int radius, float noise, float brightness, float contrast, float saturation) {
 	struct blur_data *buff_data = &scene->blur_data;
@@ -2180,6 +2189,16 @@ static float get_luminance_multiplier(const struct wlr_color_luminances *src_lum
 	return (dst_lum->reference / src_lum->reference) * (src_lum->max / dst_lum->max);
 }
 
+/** A blur's lens in buffer pixels at an output's scale, which reads only from
+ * within the blur's box. */
+static struct fx_lens scene_blur_lens(const struct wlr_scene_blur *blur, float scale) {
+	struct fx_lens lens = blur->lens;
+	float across = fmin(blur->width, blur->height) - 1;
+	lens.strength = fmin(lens.strength, across / (1 + lens.dispersion)) * scale;
+	lens.depth *= scale;
+	return lens;
+}
+
 static void scene_entry_render(struct render_list_entry *entry, const struct render_data *data) {
 	struct wlr_scene_node *node = entry->node;
 	struct fx_gles_render_pass *fx_pass = fx_get_render_pass(data->render_pass);
@@ -2453,6 +2472,10 @@ static void scene_entry_render(struct render_list_entry *entry, const struct ren
 		transform_output_box(&blur_clipped_region_box, data);
 		fx_corner_radii_transform(node_transform, &blur_clipped_corners);
 
+		// The light is at the output's top left, a corner of the box around 1, 1
+		struct wlr_box light = {0};
+		wlr_box_transform(&light, &light, wlr_output_transform_invert(data->transform), 2, 2);
+
 		struct fx_render_blur_pass_options blur_options = {
 			.tex_options = {
 				.base = (struct wlr_render_texture_options) {
@@ -2468,6 +2491,8 @@ static void scene_entry_render(struct render_list_entry *entry, const struct ren
 				.clip_box = &dst_box,
 				.corners = fx_corner_radii_scale(blur_corners, data->scale),
 				.discard_transparent = false,
+				.lens = scene_blur_lens(blur, data->scale),
+				.lens_light = { light.x - 1, light.y - 1 },
 			},
 			.clipped_region = {
 				.area = blur_clipped_region_box,
@@ -3125,6 +3150,9 @@ static bool should_blur_node_extend_damage(struct wlr_scene_node *node,
 		if (blur_node->strength < 1.0f) {
 			*blur_data = blur_data_apply_strength(blur_data, blur_node->strength);
 		}
+		if (blur_node->lens.depth > 0.0f) {
+			return true;
+		}
 		break;
 	case WLR_SCENE_NODE_OPTIMIZED_BLUR:;
 		struct wlr_scene_optimized_blur *optimized_node =
@@ -3140,11 +3168,25 @@ static bool should_blur_node_extend_damage(struct wlr_scene_node *node,
 	return is_scene_blur_enabled(blur_data);
 }
 
-static bool apply_blur_region(struct wlr_scene_node *node, struct blur_data *blur_data,
+static bool apply_blur_region(struct render_list_entry *entry, struct blur_data *blur_data,
 		struct render_data *render_data, struct wlr_output_state *output_state,
 		const pixman_region32_t *original_damage, pixman_region32_t *blur_padding_region) {
 	bool should_compensate_blur = false;
 	const int sample_size = blur_data_calc_size(blur_data);
+
+	// A lens reads from further in its box, and nothing outside it
+	struct wlr_scene_node *node = entry->node;
+	int lens_reach = 0;
+	if (node->type == WLR_SCENE_NODE_BLUR) {
+		struct fx_lens lens = scene_blur_lens(wlr_scene_blur_from_node(node), render_data->scale);
+		lens_reach = fx_lens_reach(&lens);
+	}
+	struct wlr_box box = {
+		.x = entry->x - render_data->logical.x,
+		.y = entry->y - render_data->logical.y,
+	};
+	scene_node_get_size(node, &box.width, &box.height);
+	transform_output_box(&box, render_data);
 
 	pixman_region32_t node_visible_region;
 	pixman_region32_init(&node_visible_region);
@@ -3155,6 +3197,9 @@ static bool apply_blur_region(struct wlr_scene_node *node, struct blur_data *blu
 	pixman_region32_t expanded_damage;
 	pixman_region32_init(&expanded_damage);
 	wlr_region_expand(&expanded_damage, original_damage, sample_size);
+	pixman_region32_intersect_rect(&expanded_damage, &expanded_damage,
+		box.x, box.y, box.width, box.height);
+	wlr_region_expand(&expanded_damage, &expanded_damage, lens_reach);
 
 	pixman_region32_t intersection;
 	pixman_region32_init(&intersection);
@@ -3176,6 +3221,9 @@ static bool apply_blur_region(struct wlr_scene_node *node, struct blur_data *blu
 
 		// Expand it once more to get the blur padding region
 		// which is key for artifact removal :)
+		wlr_region_expand(&intersection, &intersection, lens_reach);
+		pixman_region32_intersect_rect(&intersection, &intersection,
+			box.x, box.y, box.width, box.height);
 		wlr_region_expand(&intersection, &intersection, sample_size);
 		// Don't re-add already added rectangles
 		pixman_region32_subtract(&intersection, &intersection, blur_padding_region);
@@ -3595,7 +3643,7 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
 				break;
 			}
 
-			if (apply_blur_region(node, &blur_data, &render_data, state,
+			if (apply_blur_region(entry, &blur_data, &render_data, state,
 						&original_damage, &blur_padding_region)) {
 				should_compensate_blur = true;
 				fx_pass->has_blur = true;

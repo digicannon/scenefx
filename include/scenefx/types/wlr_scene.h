@@ -32,6 +32,7 @@
 #include "scenefx/types/fx/clipped_region.h"
 #include "scenefx/types/linked_node.h"
 #include "scenefx/types/fx/gradient.h"
+#include "scenefx/types/fx/lens.h"
 
 struct wlr_output;
 struct wlr_output_layout;
@@ -206,6 +207,8 @@ struct wlr_scene_blur {
 	/* Pixels whose alpha is at or below this value are not blurred. Only
 	 * used when a transparency mask source is set. Default is 0.0f. */
 	float ignore_alpha_threshold;
+
+	struct fx_lens lens;
 };
 
 /** A scene-graph node telling SceneFX to render the optimized blur */
@@ -736,6 +739,13 @@ void wlr_scene_blur_set_strength(struct wlr_scene_blur *blur, float strength);
  */
 void wlr_scene_blur_set_clipped_region(struct wlr_scene_blur *blur,
 		struct clipped_region clipped_region);
+
+/**
+ * Sets the lens what is below the blur is seen through, shaped by the blur's
+ * size and corners. It is drawn even where the strength leaves no blur. Not
+ * supported with a transparency mask source.
+ */
+void wlr_scene_blur_set_lens(struct wlr_scene_blur *blur, struct fx_lens lens);
 
 /**
  * If this node represents a wlr_scene_optimized_blur node, that node will
