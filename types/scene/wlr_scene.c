@@ -802,6 +802,28 @@ static void restack_xwayland_surface(struct wlr_scene_node *node,
 }
 #endif
 
+static void uncover_blurred(struct wlr_scene_blur *blur, int lx, int ly,
+		struct scene_update_data *data) {
+	struct blur_data blur_data = scene_node_get_root(&blur->node)->blur_data;
+	if (blur->should_only_blur_bottom_layer || pixman_region32_empty(&blur->node.visible)) {
+		return;
+	}
+
+	blur_data = blur_data_apply_strength(&blur_data, blur->strength);
+
+	pixman_region32_t read;
+	pixman_region32_init(&read);
+	pixman_region32_copy(&read, &blur->node.visible);
+	if (blur->lens.depth > 0.0f) {
+		pixman_region32_union_rect(&read, &read, lx, ly, blur->width, blur->height);
+	}
+	wlr_region_expand(&read, &read, blur_data_calc_size(&blur_data));
+	pixman_region32_intersect(&read, &read, data->update_region);
+	// Nodes above must not cull what the blur samples
+	pixman_region32_union(data->visible, data->visible, &read);
+	pixman_region32_fini(&read);
+}
+
 static bool scene_node_update_iterator(struct wlr_scene_node *node,
 		int lx, int ly, void *_data) {
 	struct scene_update_data *data = _data;
@@ -847,6 +869,8 @@ static bool scene_node_update_iterator(struct wlr_scene_node *node,
 			pixman_region32_fini(&corners);
 			pixman_region32_fini(&inside);
 		}
+
+		uncover_blurred(blur, lx, ly, data);
 	}
 
 	if (data->calculate_visibility) {
@@ -911,14 +935,26 @@ static void scene_node_bounds(struct wlr_scene_node *node,
 
 static void scene_update_region(struct wlr_scene *scene,
 		const pixman_region32_t *update_region) {
+	// Blurs sample this far outside of the region
+	pixman_region32_t around;
+	pixman_region32_init(&around);
+	wlr_region_expand(&around, update_region, blur_data_calc_size(&scene->blur_data));
+	struct pixman_box32 *around_box = pixman_region32_extents(&around);
+	struct wlr_box box = {
+		.x = around_box->x1,
+		.y = around_box->y1,
+		.width = around_box->x2 - around_box->x1,
+		.height = around_box->y2 - around_box->y1,
+	};
+
 	pixman_region32_t visible;
 	pixman_region32_init(&visible);
-	pixman_region32_copy(&visible, update_region);
+	pixman_region32_copy(&visible, &around);
 
 	struct pixman_box32 *region_box = pixman_region32_extents(update_region);
 	struct scene_update_data data = {
 		.visible = &visible,
-		.update_region = update_region,
+		.update_region = &around,
 		.update_box = {
 			.x = region_box->x1,
 			.y = region_box->y1,
@@ -931,9 +967,10 @@ static void scene_update_region(struct wlr_scene *scene,
 	};
 
 	// update node visibility and output enter/leave events
-	scene_nodes_in_box(&scene->tree.node, &data.update_box, scene_node_update_iterator, &data);
+	scene_nodes_in_box(&scene->tree.node, &box, scene_node_update_iterator, &data);
 
 	pixman_region32_fini(&visible);
+	pixman_region32_fini(&around);
 }
 
 static void scene_node_cleanup_when_disabled(struct wlr_scene_node *node,
@@ -3688,6 +3725,11 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
 	if (scene_output->scene->calculate_visibility) {
 		for (int i = list_len - 1; i >= 0; i--) {
 			struct render_list_entry *entry = &list_data[i];
+
+			// Nodes above a blur must not cull the background it samples
+			if (entry->node->type == WLR_SCENE_NODE_BLUR) {
+				break;
+			}
 
 			// We must only cull opaque regions that are visible by the node.
 			// The node's visibility will have the knowledge of a black rect
