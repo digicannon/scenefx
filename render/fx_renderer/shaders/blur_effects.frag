@@ -43,7 +43,7 @@ mat4 saturationMatrix() {
 }
 
 float noiseAmount(vec2 p) {
-	vec3 p3 = fract(vec3(p.xyx) * 1689.1984);
+	vec3 p3 = fract(vec3(p.xyx) * 0.1031);
 	p3 += dot(p3, p3.yzx + 33.33);
 	float hash = fract((p3.x + p3.y) * p3.z);
 	return (mod(hash, 1.0) - 0.5) * noise;
@@ -53,6 +53,6 @@ void main() {
 	vec4 color = texture2D(tex, v_texcoord);
 	// Do *not* transpose the combined matrix when multiplying
 	color = brightnessMatrix() * contrastMatrix() * saturationMatrix() * color;
-	color.xyz += noiseAmount(v_texcoord);
+	color.xyz += noiseAmount(gl_FragCoord.xy);
 	gl_FragColor = color;
 }
