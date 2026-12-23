@@ -802,9 +802,46 @@ static void restack_xwayland_surface(struct wlr_scene_node *node,
 }
 #endif
 
+/** The settings a blur is drawn with, before its strength */
+static struct blur_data scene_blur_get_blur_data(struct wlr_scene_blur *blur) {
+	if (blur->has_blur_data && !blur->should_only_blur_bottom_layer) {
+		return blur->blur_data;
+	}
+	return scene_node_get_root(&blur->node)->blur_data;
+}
+
+/** How far outside of itself any blur shown in a node samples at most */
+static int scene_node_blur_size(struct wlr_scene_node *node) {
+	if (!node->enabled) {
+		return 0;
+	}
+
+	struct blur_data blur_data;
+	switch (node->type) {
+	case WLR_SCENE_NODE_TREE:;
+		int size = 0;
+		struct wlr_scene_node *child;
+		wl_list_for_each(child, &wlr_scene_tree_from_node(node)->children, link) {
+			int child_size = scene_node_blur_size(child);
+			size = child_size > size ? child_size : size;
+		}
+		return size;
+	case WLR_SCENE_NODE_BLUR:;
+		struct wlr_scene_blur *blur = wlr_scene_blur_from_node(node);
+		blur_data = scene_blur_get_blur_data(blur);
+		blur_data = blur_data_apply_strength(&blur_data, blur->strength);
+		return blur_data_calc_size(&blur_data);
+	case WLR_SCENE_NODE_OPTIMIZED_BLUR:
+		blur_data = scene_node_get_root(node)->blur_data;
+		return blur_data_calc_size(&blur_data);
+	default:
+		return 0;
+	}
+}
+
 static void uncover_blurred(struct wlr_scene_blur *blur, int lx, int ly,
 		struct scene_update_data *data) {
-	struct blur_data blur_data = scene_node_get_root(&blur->node)->blur_data;
+	struct blur_data blur_data = scene_blur_get_blur_data(blur);
 	if (blur->should_only_blur_bottom_layer || pixman_region32_empty(&blur->node.visible)) {
 		return;
 	}
@@ -938,7 +975,7 @@ static void scene_update_region(struct wlr_scene *scene,
 	// Blurs sample this far outside of the region
 	pixman_region32_t around;
 	pixman_region32_init(&around);
-	wlr_region_expand(&around, update_region, blur_data_calc_size(&scene->blur_data));
+	wlr_region_expand(&around, update_region, scene_node_blur_size(&scene->tree.node));
 	struct pixman_box32 *around_box = pixman_region32_extents(&around);
 	struct wlr_box box = {
 		.x = around_box->x1,
@@ -1438,6 +1475,19 @@ void wlr_scene_blur_set_lens(struct wlr_scene_blur *blur, struct fx_lens lens) {
 	}
 
 	blur->lens = lens;
+	scene_node_update(&blur->node, NULL);
+}
+
+void wlr_scene_blur_set_blur_data(struct wlr_scene_blur *blur,
+		const struct blur_data *blur_data) {
+	struct blur_data new_data = blur_data ? *blur_data : (struct blur_data){0};
+	if (blur->has_blur_data == (blur_data != NULL)
+			&& memcmp(&blur->blur_data, &new_data, sizeof(new_data)) == 0) {
+		return;
+	}
+
+	blur->blur_data = new_data;
+	blur->has_blur_data = blur_data != NULL;
 	scene_node_update(&blur->node, NULL);
 }
 
@@ -2513,6 +2563,8 @@ static void scene_entry_render(struct render_list_entry *entry, const struct ren
 		struct wlr_box light = {0};
 		wlr_box_transform(&light, &light, wlr_output_transform_invert(data->transform), 2, 2);
 
+		struct blur_data blur_data = scene_blur_get_blur_data(blur);
+
 		struct fx_render_blur_pass_options blur_options = {
 			.tex_options = {
 				.base = (struct wlr_render_texture_options) {
@@ -2536,7 +2588,7 @@ static void scene_entry_render(struct render_list_entry *entry, const struct ren
 				.corners = fx_corner_radii_scale(blur_clipped_corners, data->scale),
 			},
 			.use_optimized_blur = blur->should_only_blur_bottom_layer,
-			.blur_data = &scene->blur_data,
+			.blur_data = &blur_data,
 			.ignore_transparent = mask != NULL,
 			.ignore_alpha_threshold = blur->ignore_alpha_threshold,
 			.blur_strength = blur->strength,
@@ -3662,11 +3714,13 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
 		// (the region where artifacts will be visible). This method fixes blur
 		// nodes not updating properly when nearby, non-blurred nodes get
 		// damaged while avoiding to re-render the whole nodes blur region. It
-		// also allows for node-individual blur_data if needed in the future.
+		// also allows for node-individual blur_data.
 		for (int i = list_len - 1; i >= 0; i--) {
 			struct render_list_entry *entry = &list_data[i];
 			struct wlr_scene_node *node = entry->node;
-			struct blur_data blur_data = scene_output->scene->blur_data;
+			struct blur_data blur_data = node->type == WLR_SCENE_NODE_BLUR
+				? scene_blur_get_blur_data(wlr_scene_blur_from_node(node))
+				: scene_output->scene->blur_data;
 			if (!should_blur_node_extend_damage(node, fx_pass, &blur_data)) {
 				continue;
 			}

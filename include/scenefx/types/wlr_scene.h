@@ -209,6 +209,10 @@ struct wlr_scene_blur {
 	float ignore_alpha_threshold;
 
 	struct fx_lens lens;
+
+	/* Used in place of the scene's if has_blur_data is set */
+	struct blur_data blur_data;
+	bool has_blur_data;
 };
 
 /** A scene-graph node telling SceneFX to render the optimized blur */
@@ -728,6 +732,14 @@ void wlr_scene_blur_set_ignore_alpha_threshold(struct wlr_scene_blur *blur,
  * fade-out effect.
  */
 void wlr_scene_blur_set_strength(struct wlr_scene_blur *blur, float strength);
+
+/**
+ * Sets the blur's own settings, which its strength scales in place of the
+ * scene's, or with NULL, has it use the scene's again. A blur of only the
+ * bottom layer always uses the scene's, which that is drawn with.
+ */
+void wlr_scene_blur_set_blur_data(struct wlr_scene_blur *blur,
+	const struct blur_data *blur_data);
 
 /**
  * Sets the region where to clip the blur.
