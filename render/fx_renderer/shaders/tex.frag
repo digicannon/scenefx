@@ -75,7 +75,8 @@ vec4 sample_texture(vec2 coord) {
 	vec3 p = fract(gl_FragCoord.xyx * 0.1031);
 	p += dot(p, p.yzx + 33.33);
 	color.rgb += (fract((p.x + p.y) * p.z) - 0.5) * blur.x;
-	return color;
+	// As it would be in a buffer, before what it is mixed with
+	return clamp(color, 0.0, 1.0);
 #endif
 }
 
