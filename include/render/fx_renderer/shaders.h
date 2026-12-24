@@ -20,6 +20,7 @@ enum fx_tex_shader_source {
 	SHADER_SOURCE_TEXTURE_RGBA = 1,
 	SHADER_SOURCE_TEXTURE_RGBX = 2,
 	SHADER_SOURCE_TEXTURE_EXTERNAL = 3,
+	SHADER_SOURCE_BLUR = 4,
 };
 
 struct shader_corner_radii {
@@ -103,6 +104,7 @@ struct tex_shader {
 
 	GLint discard_transparent;
 	GLint ignore_alpha_threshold;
+	GLint tint;
 
 	// Only used for the effects shader
 	struct {
@@ -117,6 +119,9 @@ struct tex_shader {
 		GLint lens;
 		GLint lens_tint;
 		GLint lens_light;
+
+		// Only used for a blur
+		GLint blur;
 	} effects;
 };
 
@@ -155,18 +160,5 @@ struct blur_shader {
 bool link_blur1_program(struct blur_shader *shader);
 bool link_blur2_program(struct blur_shader *shader);
 
-struct blur_effects_shader {
-	GLuint program;
-	GLint proj;
-	GLint tex_proj;
-	GLint tex;
-	GLint pos_attrib;
-	GLfloat noise;
-	GLfloat brightness;
-	GLfloat contrast;
-	GLfloat saturation;
-};
-
-bool link_blur_effects_program(struct blur_effects_shader *shader);
 
 #endif

@@ -8,6 +8,7 @@
 #include <wlr/types/wlr_buffer.h>
 
 struct fx_renderer;
+struct wlr_compositor;
 
 struct wlr_renderer *fx_renderer_create_with_drm_fd(int drm_fd);
 struct wlr_renderer *fx_renderer_create(struct wlr_backend *backend);
@@ -30,6 +31,13 @@ struct fx_texture_attribs {
 
 struct wlr_texture *fx_texture_from_buffer(struct wlr_renderer *wlr_renderer,
 		struct wlr_buffer *buffer);
+
+/**
+ * Has what the compositor's clients draw in shared memory copied to the GPU a little at a
+ * time between frames, rather than each window's whole as it's committed. Commits wait for
+ * their copy. The compositor's renderer must be an fx_renderer and outlive it.
+ */
+bool fx_uploads_create(struct wlr_compositor *compositor, struct wl_event_loop *loop);
 
 void fx_texture_get_attribs(struct wlr_texture *texture,
 	struct fx_texture_attribs *attribs);

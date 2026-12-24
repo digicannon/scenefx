@@ -20,7 +20,6 @@
 #include "box_shadow_frag_src.h"
 #include "blur1_frag_src.h"
 #include "blur2_frag_src.h"
-#include "blur_effects_frag_src.h"
 
 GLuint compile_shader(GLuint type, const GLchar *src) {
 	GLuint shader = glCreateShader(type);
@@ -230,8 +229,8 @@ bool link_quad_round_program(struct quad_round_shader *shader, int32_t max_gradi
 
 bool link_tex_program(struct tex_shader *shader, enum fx_tex_shader_source source,
 		bool effects) {
-	GLchar frag_src_part[4096];
-	GLchar frag_src[8192];
+	GLchar frag_src_part[8192];
+	GLchar frag_src[12288];
 	snprintf(frag_src_part, sizeof(frag_src_part),
 		tex_frag_src, source, effects);
 	snprintf(frag_src, sizeof(frag_src),
@@ -250,6 +249,7 @@ bool link_tex_program(struct tex_shader *shader, enum fx_tex_shader_source sourc
 	shader->tex_proj = glGetUniformLocation(prog, "tex_proj");
 
 	shader->discard_transparent = glGetUniformLocation(prog, "discard_transparent");
+	shader->tint = glGetUniformLocation(prog, "tint");
 	shader->ignore_alpha_threshold =
 		glGetUniformLocation(prog, "ignore_alpha_threshold");
 
@@ -273,6 +273,7 @@ bool link_tex_program(struct tex_shader *shader, enum fx_tex_shader_source sourc
 	shader->effects.lens = glGetUniformLocation(prog, "lens");
 	shader->effects.lens_tint = glGetUniformLocation(prog, "lens_tint");
 	shader->effects.lens_light = glGetUniformLocation(prog, "lens_light");
+	shader->effects.blur = glGetUniformLocation(prog, "blur");
 
 	return true;
 }
@@ -336,24 +337,6 @@ bool link_blur2_program(struct blur_shader *shader) {
 	shader->halfpixel = glGetUniformLocation(prog, "halfpixel");
 	shader->uv_min = glGetUniformLocation(prog, "uv_min");
 	shader->uv_max = glGetUniformLocation(prog, "uv_max");
-
-	return true;
-}
-
-bool link_blur_effects_program(struct blur_effects_shader *shader) {
-	GLuint prog;
-	shader->program = prog = link_program(blur_effects_frag_src);
-	if (!shader->program) {
-		return false;
-	}
-	shader->proj = glGetUniformLocation(prog, "proj");
-	shader->tex = glGetUniformLocation(prog, "tex");
-	shader->pos_attrib = glGetAttribLocation(prog, "pos");
-	shader->tex_proj = glGetUniformLocation(prog, "tex_proj");
-	shader->noise = glGetUniformLocation(prog, "noise");
-	shader->brightness = glGetUniformLocation(prog, "brightness");
-	shader->contrast = glGetUniformLocation(prog, "contrast");
-	shader->saturation = glGetUniformLocation(prog, "saturation");
 
 	return true;
 }

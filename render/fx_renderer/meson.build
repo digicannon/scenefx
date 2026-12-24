@@ -14,6 +14,7 @@ scenefx_files += files(
 	'fx_framebuffer.c',
 	'fx_offscreen_buffers.c',
 	'fx_texture.c',
+	'fx_upload.c',
 	'fx_renderer.c',
 )
 

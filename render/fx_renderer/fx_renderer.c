@@ -91,10 +91,10 @@ static inline void free_shaders(struct fx_renderer *renderer) {
 	glDeleteProgram(renderer->shaders.tex_effects_rgba.program);
 	glDeleteProgram(renderer->shaders.tex_effects_rgbx.program);
 	glDeleteProgram(renderer->shaders.tex_effects_ext.program);
+	glDeleteProgram(renderer->shaders.tex_effects_blur.program);
 	glDeleteProgram(renderer->shaders.box_shadow.program);
 	glDeleteProgram(renderer->shaders.blur1.program);
 	glDeleteProgram(renderer->shaders.blur2.program);
-	glDeleteProgram(renderer->shaders.blur_effects.program);
 	pop_fx_debug(renderer);
 }
 
@@ -396,6 +396,11 @@ static bool link_shaders(struct fx_renderer *renderer) {
 		wlr_log(WLR_ERROR, "Could not link tex_effects_EXTERNAL shader");
 		goto error;
 	}
+	if (!link_tex_program(&renderer->shaders.tex_effects_blur,
+				SHADER_SOURCE_BLUR, true)) {
+		wlr_log(WLR_ERROR, "Could not link tex_effects_BLUR shader");
+		goto error;
+	}
 
 	// box shadow shader
 	if (!link_box_shadow_program(&renderer->shaders.box_shadow)) {
@@ -410,10 +415,6 @@ static bool link_shaders(struct fx_renderer *renderer) {
 	}
 	if (!link_blur2_program(&renderer->shaders.blur2)) {
 		wlr_log(WLR_ERROR, "Could not link blur2 shader");
-		goto error;
-	}
-	if (!link_blur_effects_program(&renderer->shaders.blur_effects)) {
-		wlr_log(WLR_ERROR, "Could not link blur_effects shader");
 		goto error;
 	}
 
@@ -444,6 +445,7 @@ struct wlr_renderer *fx_renderer_create_egl(struct wlr_egl *egl) {
 
 	wl_list_init(&renderer->buffers);
 	wl_list_init(&renderer->textures);
+	wl_list_init(&renderer->uploads);
 	wl_list_init(&renderer->offscreen_buffers);
 
 	renderer->egl = egl;

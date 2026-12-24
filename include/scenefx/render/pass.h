@@ -45,6 +45,14 @@ struct fx_render_texture_options {
 	 * texture that covers the buffer, its shape clip_box and corners. */
 	struct fx_lens lens;
 	float lens_light[2];
+
+	/* The effects of the blur that the texture is of. NULL for any other. */
+	const struct blur_data *blur_data;
+
+	/* Mixed over the texture where tint_region is, as a rect drawn over it there
+	 * would be, but without filling those pixels again. Nowhere if NULL. */
+	struct wlr_render_color tint;
+	const pixman_region32_t *tint_region;
 };
 
 struct fx_render_rect_options {
@@ -96,6 +104,11 @@ struct fx_gles_render_pass *fx_get_render_pass(struct wlr_render_pass *render_pa
  */
 bool fx_render_pass_init_offscreen_buffers(struct wlr_render_pass *render_pass,
 		struct wlr_output *output);
+
+/**
+ * Starts the GPU on what was rendered so far, while the rest is.
+ */
+void fx_render_pass_flush(struct fx_gles_render_pass *render_pass);
 
 /**
  * Render a fx texture.

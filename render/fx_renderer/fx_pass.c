@@ -109,6 +109,10 @@ struct fx_gles_render_pass *fx_get_render_pass(struct wlr_render_pass *render_pa
 	return pass;
 }
 
+void fx_render_pass_flush(struct fx_gles_render_pass *pass) {
+	glFlush();
+}
+
 static bool render_pass_submit(struct wlr_render_pass *wlr_pass) {
 	struct fx_gles_render_pass *pass = fx_get_render_pass(wlr_pass);
 	struct fx_renderer *renderer = pass->buffer->renderer;
@@ -361,10 +365,13 @@ void fx_render_pass_add_texture(struct fx_gles_render_pass *pass,
 
 	bool use_effects = !fx_corner_fradii_is_empty(&fx_options->corners)
 		|| clipped_fregion_is_valid(&fx_options->clipped_region)
-		|| fx_options->lens.depth > 0.0f;
+		|| fx_options->lens.depth > 0.0f
+		|| fx_options->blur_data != NULL;
 	switch (texture->target) {
 	case GL_TEXTURE_2D:
-		if (texture->has_alpha) {
+		if (fx_options->blur_data != NULL) {
+			shader = &renderer->shaders.tex_effects_blur;
+		} else if (texture->has_alpha) {
 			shader = use_effects
 				? &renderer->shaders.tex_effects_rgba
 				: &renderer->shaders.tex_rgba;
@@ -413,6 +420,7 @@ void fx_render_pass_add_texture(struct fx_gles_render_pass *pass,
 			use_effects ? (
 			 shader == &renderer->shaders.tex_effects_rgba ? "Effects RGBA"
 			 : shader == &renderer->shaders.tex_effects_rgbx ? "Effects RGBX"
+			 : shader == &renderer->shaders.tex_effects_blur ? "Effects blur"
 			 : "Effects EXT"
 			) : (
 				shader == &renderer->shaders.tex_rgba ? "RGBA"
@@ -498,11 +506,29 @@ void fx_render_pass_add_texture(struct fx_gles_render_pass *pass,
 		glUniform4f(shader->effects.lens, lens->depth, lens->strength, lens->dispersion, lens->rim);
 		glUniform4fv(shader->effects.lens_tint, 1, lens->tint);
 		glUniform2fv(shader->effects.lens_light, 1, fx_options->lens_light);
+
+		const struct blur_data *blur_data = fx_options->blur_data;
+		if (blur_data != NULL) {
+			glUniform4f(shader->effects.blur, blur_data->noise, blur_data->brightness,
+				blur_data->contrast, blur_data->saturation);
+		}
 	}
 
 	set_proj_matrix(shader->proj, pass->projection_matrix, &dst_box);
 	set_tex_matrix(shader->tex_proj, options->transform, &src_fbox);
 
+	if (fx_options->tint_region != NULL) {
+		const struct wlr_render_color *tint = &fx_options->tint;
+		pixman_region32_t tinted;
+		pixman_region32_init(&tinted);
+		pixman_region32_intersect(&tinted, &clip_region, fx_options->tint_region);
+		pixman_region32_subtract(&clip_region, &clip_region, &tinted);
+		glUniform4f(shader->tint, tint->r, tint->g, tint->b, tint->a);
+		render(&dst_box, &tinted, shader->pos_attrib);
+		pixman_region32_fini(&tinted);
+	}
+
+	glUniform4f(shader->tint, 0, 0, 0, 0);
 	render(&dst_box, &clip_region, shader->pos_attrib);
 	pixman_region32_fini(&clip_region);
 
@@ -935,69 +961,14 @@ static void render_blur_segments(struct fx_gles_render_pass *pass,
 	}
 }
 
-static void render_blur_effects(struct fx_gles_render_pass *pass,
-		struct fx_render_blur_pass_options *fx_options) {
-	struct fx_render_texture_options *tex_options = &fx_options->tex_options;
-	struct wlr_render_texture_options *options = &tex_options->base;
-	struct fx_renderer *renderer = pass->buffer->renderer;
-	struct blur_data *blur_data = fx_options->blur_data;
-	struct fx_texture *texture = fx_get_texture(options->texture);
-
-	struct blur_effects_shader shader = renderer->shaders.blur_effects;
-
-	struct wlr_box dst_box;
-	struct wlr_fbox src_fbox;
-	wlr_render_texture_options_get_src_box(options, &src_fbox);
-	wlr_render_texture_options_get_dst_box(options, &dst_box);
-
-	src_fbox.x /= options->texture->width;
-	src_fbox.y /= options->texture->height;
-	src_fbox.width /= options->texture->width;
-	src_fbox.height /= options->texture->height;
-
-	glDisable(GL_BLEND);
-	glDisable(GL_STENCIL_TEST);
-
-	TRACY_BOTH_ZONES_START(renderer);
-	push_fx_debug(renderer);
-
-	glUseProgram(shader.program);
-
-	glActiveTexture(GL_TEXTURE0);
-	glBindTexture(texture->target, texture->tex);
-
-	switch (options->filter_mode) {
-	case WLR_SCALE_FILTER_BILINEAR:
-		glTexParameteri(texture->target, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-		glTexParameteri(texture->target, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-		break;
-	case WLR_SCALE_FILTER_NEAREST:
-		abort();
-	}
-
-	glUniform1i(shader.tex, 0);
-	glUniform1f(shader.noise, blur_data->noise);
-	glUniform1f(shader.brightness, blur_data->brightness);
-	glUniform1f(shader.contrast, blur_data->contrast);
-	glUniform1f(shader.saturation, blur_data->saturation);
-
-	set_proj_matrix(shader.proj, pass->projection_matrix, &dst_box);
-	set_tex_matrix(shader.tex_proj, options->transform, &src_fbox);
-
-	render(&dst_box, options->clip, shader.pos_attrib);
-
-	glBindTexture(texture->target, 0);
-
-	pop_fx_debug(renderer);
-	TRACY_BOTH_ZONES_END;
-
-	wlr_texture_destroy(options->texture);
-}
-
-// Blurs the fx_options current_buffer content and returns the blurred framebuffer.
+// Blurs the fx_options current_buffer content and returns the blurred framebuffer,
+// without its brightness and such, which it is to be drawn with.
 // Returns NULL when the blur parameters reach 0.
+// The last passes up cost the most, as they fill the most pixels, and spread the
+// least. A blur spread by three passes or more is too smooth to need them all: with
+// halved, it is left as many times halved in size, to be scaled up as it is drawn.
 static struct fx_framebuffer *get_main_buffer_blur(struct fx_gles_render_pass *pass,
-		struct fx_render_blur_pass_options *fx_options) {
+		struct fx_render_blur_pass_options *fx_options, int *halved) {
 	if (pass->fx_offscreen_buffers == NULL) {
 		wlr_log(WLR_ERROR, "FX Pass offscreen buffers not initialized. Skipping getting blur...");
 		return NULL;
@@ -1079,33 +1050,23 @@ static struct fx_framebuffer *get_main_buffer_blur(struct fx_gles_render_pass *p
 		render_blur_segments(pass, fx_options, &renderer->shaders.blur1, i);
 	}
 
+	const int level = halved != NULL ? fmax(0, fmin(2, blur_data.num_passes - 2)) : 0;
+	if (halved != NULL) {
+		*halved = level;
+	}
+
 	// Upscale
-	for (int i = blur_data.num_passes - 1; i >= 0; --i) {
+	for (int i = blur_data.num_passes - 1; i >= level; --i) {
 		// when upsampling we make the region twice as big
 		wlr_region_scale(&scaled_damage, &damage, 1.0f / (1 << i));
+		if (i == level && level > 0) {
+			// Scaled up, a pixel is mixed with those beside it
+			wlr_region_expand(&scaled_damage, &scaled_damage, 1);
+		}
 		render_blur_segments(pass, fx_options, &renderer->shaders.blur2, i + 1);
 	}
 
 	pixman_region32_fini(&scaled_damage);
-
-	// Render additional blur effects like saturation, noise, contrast, etc...
-	if (blur_data_should_parameters_blur_effects(&blur_data)
-			&& pixman_region32_not_empty(&damage)) {
-		if (fx_options->current_buffer == pass->fx_offscreen_buffers->effects_buffer) {
-			fx_framebuffer_bind(pass->fx_offscreen_buffers->effects_buffer_swapped);
-		} else {
-			fx_framebuffer_bind(pass->fx_offscreen_buffers->effects_buffer);
-		}
-		fx_options->tex_options.base.clip = &damage;
-		fx_options->tex_options.base.texture = fx_texture_from_buffer(
-				&renderer->wlr_renderer, fx_options->current_buffer->buffer);
-		render_blur_effects(pass, fx_options);
-		if (fx_options->current_buffer != pass->fx_offscreen_buffers->effects_buffer) {
-			fx_options->current_buffer = pass->fx_offscreen_buffers->effects_buffer;
-		} else {
-			fx_options->current_buffer = pass->fx_offscreen_buffers->effects_buffer_swapped;
-		}
-	}
 
 	pixman_region32_fini(&damage);
 
@@ -1133,6 +1094,9 @@ void fx_render_pass_add_blur(struct fx_gles_render_pass *pass,
 
 	const bool has_strength = fx_options->blur_strength < 1.0;
 	struct fx_framebuffer *buffer = pass->fx_offscreen_buffers->optimized_blur_buffer;
+	struct blur_data blur_data =
+		blur_data_apply_strength(fx_options->blur_data, fx_options->blur_strength);
+	int halved = 0;
 
 	// What is read of what is below: through a lens, from further in
 	pixman_region32_t seen;
@@ -1155,9 +1119,10 @@ void fx_render_pass_add_blur(struct fx_gles_render_pass *pass,
 		} else {
 			blur_options.current_buffer = pass->buffer;
 		}
-		buffer = get_main_buffer_blur(pass, &blur_options);
+		buffer = get_main_buffer_blur(pass, &blur_options, &halved);
 	}
-	if (!buffer && tex_options->lens.depth > 0.0f) {
+	const bool blurred = buffer != NULL;
+	if (!blurred && tex_options->lens.depth > 0.0f) {
 		// Clear glass: the lens reads what is below it, unblurred, from a copy
 		buffer = pass->fx_offscreen_buffers->effects_buffer;
 		fx_render_pass_read_to_buffer(pass, &seen, buffer, pass->buffer);
@@ -1193,13 +1158,14 @@ void fx_render_pass_add_blur(struct fx_gles_render_pass *pass,
 	tex_options->base.src_box = (struct wlr_fbox) {
 		.x = 0,
 		.y = 0,
-		.width = buffer->buffer->width,
-		.height = buffer->buffer->height,
+		.width = (double)buffer->buffer->width / (1 << halved),
+		.height = (double)buffer->buffer->height / (1 << halved),
 	};
 	tex_options->base.texture = &blur_texture->wlr_texture;
 	// since we're capturing from the fbo, transform will always be normal
 	tex_options->base.transform = WL_OUTPUT_TRANSFORM_NORMAL;
 	tex_options->clipped_region = fx_options->clipped_region;
+	tex_options->blur_data = blurred ? &blur_data : NULL;
 	fx_render_pass_add_texture(pass, tex_options);
 
 	wlr_texture_destroy(&blur_texture->wlr_texture);
@@ -1259,7 +1225,7 @@ bool fx_render_pass_add_optimized_blur(struct fx_gles_render_pass *pass,
 	struct fx_render_blur_pass_options blur_options = *fx_options;
 	blur_options.current_buffer = pass->buffer;
 	blur_options.tex_options.base.clip = &clip;
-	struct fx_framebuffer *fx_buffer = get_main_buffer_blur(pass, &blur_options);
+	struct fx_framebuffer *fx_buffer = get_main_buffer_blur(pass, &blur_options, NULL);
 	if (fx_buffer != NULL) {
 		// Render the newly blurred content into the blur_buffer
 		fx_render_pass_read_to_buffer(pass, &clip,

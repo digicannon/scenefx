@@ -51,6 +51,14 @@ float roundedBoxShadow(vec2 lower, vec2 upper, vec2 point, float sigma, float co
 
     // The signal is only non-zero in a limited range, so don't waste samples
     float extent = sigma * 2.0;
+    const float x_whole = 0.954644; // erf(2*sqrt(0.5))
+
+    // Past the reach of the corners, and of the edges, it's the same all along
+    bvec2 straight = lessThanEqual(abs(point) + extent, halfSize - corner_radius);
+    if (straight.y) {
+        return straight.x ? 1.0 : roundedBoxShadowX(point.x, 0.0, sigma, extent, corner_radius, halfSize) / x_whole;
+    }
+
     float low = point.y - halfSize.y;
     float high = point.y + halfSize.y;
     float start = clamp(-extent, low, high);
@@ -61,12 +69,12 @@ float roundedBoxShadow(vec2 lower, vec2 upper, vec2 point, float sigma, float co
     float y = start + step * 0.5;
     float value = 0.0;
     for (int i = 0; i < 4; i++) {
-        value += roundedBoxShadowX(point.x, point.y - y, sigma, extent, corner_radius, halfSize) * gaussian(y, sigma) * step;
+        float x = straight.x ? x_whole : roundedBoxShadowX(point.x, point.y - y, sigma, extent, corner_radius, halfSize);
+        value += x * gaussian(y, sigma) * step;
         y += step;
     }
 
     // Normalize the truncated gaussian
-    const float x_whole = 0.954644; // erf(2*sqrt(0.5))
     const float y_sum = 0.963166;
     return value / (x_whole * y_sum);
 }

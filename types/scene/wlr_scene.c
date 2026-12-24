@@ -264,6 +264,7 @@ void wlr_scene_node_destroy(struct wlr_scene_node *node) {
 			wl_array_release(&scene->updated);
 			wl_array_init(&scene->updated);
 			pixman_region32_fini(&scene->update_damage);
+			pixman_region32_fini(&scene->covered);
 		}
 	} else if (node->type == WLR_SCENE_NODE_BLUR) {
 		struct wlr_scene_blur *blur = wlr_scene_blur_from_node(node);
@@ -327,6 +328,7 @@ struct wlr_scene *wlr_scene_create(void) {
 	wl_list_init(&scene->views);
 	wl_array_init(&scene->updated);
 	pixman_region32_init(&scene->update_damage);
+	pixman_region32_init(&scene->covered);
 
 	return scene;
 }
@@ -544,8 +546,34 @@ static void scene_node_opaque_region(struct wlr_scene_node *node, int x, int y,
 	pixman_region32_init_rect(opaque, x, y, width, height);
 }
 
+static bool scene_buffer_is_black_opaque(struct wlr_scene_buffer *scene_buffer) {
+	return scene_buffer->is_single_pixel_buffer &&
+		scene_buffer->single_pixel_buffer_color[0] == 0 &&
+		scene_buffer->single_pixel_buffer_color[1] == 0 &&
+		scene_buffer->single_pixel_buffer_color[2] == 0 &&
+		scene_buffer->single_pixel_buffer_color[3] == UINT32_MAX &&
+		scene_buffer->opacity == 1.0 &&
+		fx_corner_radii_is_empty(&scene_buffer->corners);
+}
+
+static bool scene_rect_is_black_opaque(struct wlr_scene_rect *scene_rect) {
+	return wlr_scene_rect_fill_is_opaque(&scene_rect->fill) &&
+		wlr_scene_rect_fill_is_black(&scene_rect->fill) &&
+		fx_corner_radii_is_empty(&scene_rect->corners) &&
+		fx_corner_radii_is_empty(&scene_rect->clipped_region.corners) &&
+		wlr_box_empty(&scene_rect->clipped_region.area);
+}
+
+static bool scene_node_is_black_opaque(struct wlr_scene_node *node) {
+	return (node->type == WLR_SCENE_NODE_RECT &&
+			scene_rect_is_black_opaque(wlr_scene_rect_from_node(node))) ||
+		(node->type == WLR_SCENE_NODE_BUFFER &&
+			scene_buffer_is_black_opaque(wlr_scene_buffer_from_node(node)));
+}
+
 struct scene_update_data {
 	pixman_region32_t *visible;
+	pixman_region32_t *black;
 	const pixman_region32_t *update_region;
 	struct wlr_box update_box;
 	struct wl_list *outputs;
@@ -883,6 +911,11 @@ static int scene_node_blur_size(struct wlr_scene_node *node) {
 static void uncover_blurred(struct wlr_scene_blur *blur, int lx, int ly,
 		struct scene_update_data *data) {
 	struct blur_data blur_data = scene_blur_get_blur_data(blur);
+	if (blur->strength <= 0.0f && blur->lens.depth <= 0.0f) {
+		// It draws nothing, so what is above still hides what is below
+		pixman_region32_clear(&blur->node.visible);
+		return;
+	}
 	if (blur->should_only_blur_bottom_layer || pixman_region32_empty(&blur->node.visible)) {
 		return;
 	}
@@ -961,6 +994,11 @@ static bool scene_node_update_iterator(struct wlr_scene_node *node,
 		}
 		pixman_region32_subtract(data->visible, data->visible, &opaque);
 		pixman_region32_fini(&opaque);
+
+		// Where it is black, it may be left to the background
+		if (scene_node_is_black_opaque(node)) {
+			pixman_region32_union(data->black, data->black, &node->visible);
+		}
 	}
 
 	update_node_update_outputs(node, data->outputs, NULL, NULL);
@@ -1044,8 +1082,17 @@ static void scene_update_region(struct wlr_scene *scene,
 		.restack_xwayland_surfaces = scene->restack_xwayland_surfaces,
 	};
 
+	pixman_region32_t black;
+	pixman_region32_init(&black);
+	data.black = &black;
+
 	// update node visibility and output enter/leave events
 	scene_nodes_in_box(&scene->tree.node, &box, scene_node_update_iterator, &data);
+
+	pixman_region32_union(&scene->covered, &scene->covered, &around);
+	pixman_region32_subtract(&scene->covered, &scene->covered, &visible);
+	pixman_region32_subtract(&scene->covered, &scene->covered, &black);
+	pixman_region32_fini(&black);
 
 	pixman_region32_fini(&visible);
 	pixman_region32_fini(&around);
@@ -2476,6 +2523,11 @@ struct render_list_entry {
 	struct wlr_scene_node *node;
 	bool highlight_transparent_region;
 	int x, y;
+
+	// In buffer pixels: where a rect is mixed into what is below it, rather than
+	// drawn, or for a buffer or a blur, where tint is mixed into it
+	pixman_region32_t mixed;
+	struct wlr_render_color tint;
 };
 
 static float get_luminance_multiplier(const struct wlr_color_luminances *src_lum,
@@ -2658,6 +2710,8 @@ static void scene_node_render(const struct render_list_entry *entry, int x, int 
 			.clip_box = view_corners ? &view->box : &dst_box,
 			.corners = view_corners ? view->corners : fx_corner_radii_scale(buffer_corners, scale),
 			.clipped_region = {0},
+			.tint = entry->tint,
+			.tint_region = &entry->mixed,
 		};
 
 		// TODO: Use the base wlr_render_pass_add_texture as a fast-path in the future
@@ -2793,6 +2847,8 @@ static void scene_node_render(const struct render_list_entry *entry, int x, int 
 				.discard_transparent = false,
 				.lens = scene_blur_lens(blur, scale),
 				.lens_light = { light.x - 1, light.y - 1 },
+				.tint = entry->tint,
+				.tint_region = &entry->mixed,
 			},
 			.clipped_region = {
 				.area = blur_clipped_region_box,
@@ -2827,7 +2883,9 @@ static void scene_view_render_tree(struct wlr_scene_tree *tree, int x, int y,
 		if (child->type != WLR_SCENE_NODE_TREE) {
 			if (!scene_node_invisible(child)) {
 				struct render_list_entry entry = { .node = child };
+				pixman_region32_init(&entry.mixed);
 				scene_node_render(&entry, cx, cy, region, data);
+				pixman_region32_fini(&entry.mixed);
 			}
 			continue;
 		}
@@ -2887,6 +2945,9 @@ static void scene_entry_render(struct render_list_entry *entry, const struct ren
 	pixman_region32_translate(&render_region, -data->logical.x, -data->logical.y);
 	logical_to_buffer_coords(&render_region, data, true);
 	pixman_region32_intersect(&render_region, &render_region, &data->damage);
+	if (node->type == WLR_SCENE_NODE_RECT) {
+		pixman_region32_subtract(&render_region, &render_region, &entry->mixed);
+	}
 	if (pixman_region32_empty(&render_region)) {
 		pixman_region32_fini(&render_region);
 		return;
@@ -2895,6 +2956,111 @@ static void scene_entry_render(struct render_list_entry *entry, const struct ren
 	scene_node_render(entry, entry->x - data->logical.x, entry->y - data->logical.y,
 		&render_region, data);
 	pixman_region32_fini(&render_region);
+}
+
+/** Where all of a node's pixels are drawn alike: not by its corners, nor its clipped region */
+static void scene_entry_even_region(const struct render_list_entry *entry,
+		const struct render_data *data, pixman_region32_t *even) {
+	struct wlr_scene_node *node = entry->node;
+	struct fx_corner_radii radii = {0};
+	struct wlr_box clipped = {0};
+	if (node->type == WLR_SCENE_NODE_RECT) {
+		radii = wlr_scene_rect_from_node(node)->corners;
+		clipped = wlr_scene_rect_from_node(node)->clipped_region.area;
+	} else if (node->type == WLR_SCENE_NODE_BLUR) {
+		radii = wlr_scene_blur_from_node(node)->corners;
+		clipped = wlr_scene_blur_from_node(node)->clipped_region.area;
+	} else {
+		radii = wlr_scene_buffer_from_node(node)->corners;
+	}
+
+	int width, height;
+	scene_node_get_size(node, &width, &height);
+	pixman_region32_t uneven =
+		create_corner_location_region(radii, entry->x, entry->y, width, height);
+	if (!wlr_box_empty(&clipped)) {
+		pixman_region32_union_rect(&uneven, &uneven, entry->x + clipped.x,
+			entry->y + clipped.y, clipped.width, clipped.height);
+	}
+	wlr_region_expand(&uneven, &uneven, 1);
+
+	pixman_region32_subtract(even, &node->visible, &uneven);
+	pixman_region32_fini(&uneven);
+	pixman_region32_translate(even, -data->logical.x, -data->logical.y);
+	logical_to_buffer_coords(even, data, false);
+	pixman_region32_intersect(even, even, &data->damage);
+}
+
+/** Whether a node draws a texture all over, that a color can be mixed into */
+static bool scene_node_takes_tint(struct wlr_scene_node *node) {
+	if (node->type == WLR_SCENE_NODE_BUFFER) {
+		return !wlr_scene_buffer_from_node(node)->is_single_pixel_buffer;
+	}
+	if (node->type != WLR_SCENE_NODE_BLUR) {
+		return false;
+	}
+
+	struct wlr_scene_blur *blur = wlr_scene_blur_from_node(node);
+	struct blur_data blur_data = scene_blur_get_blur_data(blur);
+	blur_data = blur_data_apply_strength(&blur_data, blur->strength);
+	return wlr_scene_blur_get_transparency_mask_source(blur) == NULL &&
+		blur->strength > 0.0f && is_scene_blur_enabled(&blur_data);
+}
+
+/**
+ * Mixes large translucent rects into what is right below them as that is drawn,
+ * rather than filling the same pixels once more. It looks the same: one drawn
+ * over another over the rest is the two of them mixed, drawn over the rest.
+ */
+static void mix_rects(struct render_list_entry *list, int len, const struct render_data *data) {
+	// Each takes a few draws more, so only where it saves much
+	const uint32_t least = data->trans_width * data->trans_height / 16;
+
+	pixman_region32_t left, part;
+	pixman_region32_init(&left);
+	pixman_region32_init(&part);
+	for (int i = len - 1; i >= 0; i--) {
+		struct wlr_scene_node *node = list[i].node;
+		if (node->type != WLR_SCENE_NODE_RECT ||
+				wlr_scene_rect_from_node(node)->fill.type != FILL_SOLID_COLOR) {
+			continue;
+		}
+
+		const float *color = wlr_scene_rect_from_node(node)->fill.solid_color;
+		scene_entry_even_region(&list[i], data, &left);
+		for (int j = i + 1; j < len && region_area(&left) >= least; j++) {
+			struct render_list_entry *below = &list[j];
+			if (scene_node_takes_tint(below->node)) {
+				scene_entry_even_region(below, data, &part);
+				pixman_region32_intersect(&part, &part, &left);
+				if (region_area(&part) >= least && (pixman_region32_empty(&below->mixed) ||
+						pixman_region32_equal(&below->mixed, &part))) {
+					struct wlr_render_color *tint = &below->tint;
+					*tint = (struct wlr_render_color){
+						.r = color[0] + tint->r * (1.0f - color[3]),
+						.g = color[1] + tint->g * (1.0f - color[3]),
+						.b = color[2] + tint->b * (1.0f - color[3]),
+						.a = color[3] + tint->a * (1.0f - color[3]),
+					};
+					pixman_region32_copy(&below->mixed, &part);
+					pixman_region32_union(&list[i].mixed, &list[i].mixed, &part);
+				}
+			}
+
+			// Further down, it's mixed in neither where this is drawn over that, nor
+			// where this blurs that
+			pixman_region32_copy(&part, &below->node->visible);
+			wlr_region_expand(&part, &part, scene_node_blur_size(below->node));
+			pixman_region32_translate(&part, -data->logical.x, -data->logical.y);
+			logical_to_buffer_coords(&part, data, true);
+			if (below->node->type == WLR_SCENE_NODE_RECT) {
+				pixman_region32_subtract(&part, &part, &below->mixed);
+			}
+			pixman_region32_subtract(&left, &left, &part);
+		}
+	}
+	pixman_region32_fini(&part);
+	pixman_region32_fini(&left);
 }
 
 static void scene_handle_linux_dmabuf_v1_destroy(struct wl_listener *listener,
@@ -3247,24 +3413,6 @@ struct render_list_constructor_data {
 	bool fractional_scale;
 };
 
-static bool scene_buffer_is_black_opaque(struct wlr_scene_buffer *scene_buffer) {
-	return scene_buffer->is_single_pixel_buffer &&
-		scene_buffer->single_pixel_buffer_color[0] == 0 &&
-		scene_buffer->single_pixel_buffer_color[1] == 0 &&
-		scene_buffer->single_pixel_buffer_color[2] == 0 &&
-		scene_buffer->single_pixel_buffer_color[3] == UINT32_MAX &&
-		scene_buffer->opacity == 1.0 &&
-		fx_corner_radii_is_empty(&scene_buffer->corners);
-}
-
-static bool scene_rect_is_black_opaque(struct wlr_scene_rect *scene_rect) {
-	return wlr_scene_rect_fill_is_opaque(&scene_rect->fill) &&
-		wlr_scene_rect_fill_is_black(&scene_rect->fill) &&
-		fx_corner_radii_is_empty(&scene_rect->corners) &&
-		fx_corner_radii_is_empty(&scene_rect->clipped_region.corners) &&
-		wlr_box_empty(&scene_rect->clipped_region.area);
-}
-
 static bool construct_render_list_iterator(struct wlr_scene_node *node,
 		int lx, int ly, void *_data) {
 	struct render_list_constructor_data *data = _data;
@@ -3277,23 +3425,10 @@ static bool construct_render_list_iterator(struct wlr_scene_node *node,
 	// black rect, we can ignore rendering everything under the rect, and
 	// unless fractional scale is used even the rect itself (to avoid running
 	// into issues regarding damage region expansion).
-	if (node->type == WLR_SCENE_NODE_RECT && data->calculate_visibility &&
-			(!data->fractional_scale || data->render_list->size == 0)) {
-		struct wlr_scene_rect *rect = wlr_scene_rect_from_node(node);
-
-		if (scene_rect_is_black_opaque(rect)) {
-			return false;
-		}
-	}
-
-	// Apply the same special-case to black opaque single-pixel buffers
-	if (node->type == WLR_SCENE_NODE_BUFFER && data->calculate_visibility &&
-			(!data->fractional_scale || data->render_list->size == 0)) {
-		struct wlr_scene_buffer *scene_buffer = wlr_scene_buffer_from_node(node);
-
-		if (scene_buffer_is_black_opaque(scene_buffer)) {
-			return false;
-		}
+	if (data->calculate_visibility &&
+			(!data->fractional_scale || data->render_list->size == 0) &&
+			scene_node_is_black_opaque(node)) {
+		return false;
 	}
 
 	pixman_region32_t intersection;
@@ -3319,6 +3454,7 @@ static bool construct_render_list_iterator(struct wlr_scene_node *node,
 		.y = ly,
 		.highlight_transparent_region = data->highlight_transparent_region,
 	};
+	pixman_region32_init(&entry->mixed);
 
 	return false;
 }
@@ -4079,33 +4215,15 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
 	pixman_region32_init(&background);
 	pixman_region32_copy(&background, &render_data.damage);
 
-	// Cull areas of the background that are occluded by opaque regions of
-	// scene nodes above. Those scene nodes will just render atop having us
-	// never see the background.
+	// Don't render the background where it is never seen
 	if (scene_output->scene->calculate_visibility) {
-		for (int i = list_len - 1; i >= 0; i--) {
-			struct render_list_entry *entry = &list_data[i];
-
-			// Nodes above a blur must not cull the background it samples
-			if (entry->node->type == WLR_SCENE_NODE_BLUR) {
-				break;
-			}
-
-			// We must only cull opaque regions that are visible by the node.
-			// The node's visibility will have the knowledge of a black rect
-			// that may have been omitted from the render list via the black
-			// rect optimization. In order to ensure we don't cull background
-			// rendering in that black rect region, consider the node's visibility.
-			pixman_region32_t opaque;
-			pixman_region32_init(&opaque);
-			scene_node_opaque_region(entry->node, entry->x, entry->y, &opaque);
-			pixman_region32_intersect(&opaque, &opaque, &entry->node->visible);
-
-			pixman_region32_translate(&opaque, -scene_output->x, -scene_output->y);
-			logical_to_buffer_coords(&opaque, &render_data, false);
-			pixman_region32_subtract(&background, &background, &opaque);
-			pixman_region32_fini(&opaque);
-		}
+		pixman_region32_t covered;
+		pixman_region32_init(&covered);
+		pixman_region32_copy(&covered, &scene_output->scene->covered);
+		pixman_region32_translate(&covered, -scene_output->x, -scene_output->y);
+		logical_to_buffer_coords(&covered, &render_data, false);
+		pixman_region32_subtract(&background, &background, &covered);
+		pixman_region32_fini(&covered);
 
 		if (floor(render_data.scale) != render_data.scale) {
 			wlr_region_expand(&background, &background, 1);
@@ -4123,9 +4241,19 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
 	});
 	pixman_region32_fini(&background);
 
+	if (scene_output->scene->calculate_visibility) {
+		mix_rects(list_data, list_len, &render_data);
+	}
+
 	for (int i = list_len - 1; i >= 0; i--) {
 		struct render_list_entry *entry = &list_data[i];
 		scene_entry_render(entry, &render_data);
+		pixman_region32_fini(&entry->mixed);
+
+		// The GPU starts on it, and wakes up, while the rest is prepared
+		if ((list_len - 1 - i) % 8 == 0) {
+			fx_render_pass_flush(fx_pass);
+		}
 
 		if (entry->node->type == WLR_SCENE_NODE_BUFFER) {
 			struct wlr_scene_buffer *buffer = wlr_scene_buffer_from_node(entry->node);

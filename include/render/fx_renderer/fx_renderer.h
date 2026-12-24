@@ -99,6 +99,20 @@ struct fx_texture *fx_get_texture(struct wlr_texture *wlr_texture);
 
 void fx_texture_destroy(struct fx_texture *texture);
 
+/** A texture of its own, holding `data`, or nothing yet if that's NULL. */
+struct wlr_texture *fx_texture_from_pixels(struct wlr_renderer *wlr_renderer,
+		uint32_t drm_format, uint32_t stride, uint32_t width, uint32_t height, const void *data);
+
+///
+/// fx_upload
+///
+
+/** Whether a buffer's contents were copied between frames, and wait to be taken. */
+bool fx_upload_is_ready(struct fx_renderer *renderer, struct wlr_buffer *buffer);
+
+/** The texture a buffer's contents were copied to between frames, or NULL. */
+struct wlr_texture *fx_upload_take(struct fx_renderer *renderer, struct wlr_buffer *buffer);
+
 bool wlr_texture_is_fx(struct wlr_texture *wlr_texture);
 
 bool wlr_renderer_is_fx(struct wlr_renderer *wlr_renderer);
@@ -198,15 +212,16 @@ struct fx_renderer {
 		struct tex_shader tex_effects_rgba;
 		struct tex_shader tex_effects_rgbx;
 		struct tex_shader tex_effects_ext;
+		struct tex_shader tex_effects_blur;
 
 		struct box_shadow_shader box_shadow;
 		struct blur_shader blur1;
 		struct blur_shader blur2;
-		struct blur_effects_shader blur_effects;
 	} shaders;
 
 	struct wl_list buffers; // fx_framebuffer.link
 	struct wl_list textures; // fx_texture.link
+	struct wl_list uploads; // fx_upload.link
 	struct wl_list offscreen_buffers; // fx_offscreen_buffers.link
 
 	TRACY_FN(

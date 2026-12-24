@@ -4,6 +4,7 @@
 #define SOURCE_TEXTURE_RGBA 1
 #define SOURCE_TEXTURE_RGBX 2
 #define SOURCE_TEXTURE_EXTERNAL 3
+#define SOURCE_BLUR 4
 
 #if !defined(SOURCE) || !defined(EFFECTS)
 #error Missing shader preamble
@@ -23,8 +24,13 @@ varying vec2 v_texcoord;
 
 #if SOURCE == SOURCE_TEXTURE_EXTERNAL
 uniform samplerExternalOES tex;
-#elif SOURCE == SOURCE_TEXTURE_RGBA || SOURCE == SOURCE_TEXTURE_RGBX
+#elif SOURCE == SOURCE_TEXTURE_RGBA || SOURCE == SOURCE_TEXTURE_RGBX || SOURCE == SOURCE_BLUR
 uniform sampler2D tex;
+#endif
+
+#if SOURCE == SOURCE_BLUR
+// Its noise, brightness, contrast and saturation
+uniform vec4 blur;
 #endif
 
 uniform float alpha;
@@ -53,12 +59,23 @@ uniform vec2 lens_light;
 
 uniform bool discard_transparent;
 uniform float ignore_alpha_threshold;
+uniform vec4 tint;
 
 vec4 sample_texture(vec2 coord) {
 #if SOURCE == SOURCE_TEXTURE_RGBA || SOURCE == SOURCE_TEXTURE_EXTERNAL
 	return texture2D(tex, coord);
 #elif SOURCE == SOURCE_TEXTURE_RGBX
 	return vec4(texture2D(tex, coord).rgb, 1.0);
+#elif SOURCE == SOURCE_BLUR
+	vec4 color = texture2D(tex, coord);
+	float gray = dot(color.rgb, vec3(0.3086, 0.6094, 0.0820));
+	color.rgb = mix(vec3(gray), color.rgb, blur.w) * blur.z
+		+ ((1.0 - blur.z) / 2.0 + blur.y - 1.0) * color.a;
+
+	vec3 p = fract(gl_FragCoord.xyx * 0.1031);
+	p += dot(p, p.yzx + 33.33);
+	color.rgb += (fract((p.x + p.y) * p.z) - 0.5) * blur.x;
+	return color;
 #endif
 }
 
@@ -134,6 +151,7 @@ void main() {
 #else
 	gl_FragColor = color * alpha;
 #endif
+	gl_FragColor = tint + gl_FragColor * (1.0 - tint.a);
 
 	if (discard_transparent && color.a <= ignore_alpha_threshold) {
 		discard;

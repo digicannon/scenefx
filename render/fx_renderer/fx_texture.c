@@ -26,7 +26,8 @@ static bool fx_texture_update_from_buffer(struct wlr_texture *wlr_texture,
 		struct wlr_buffer *buffer, const pixman_region32_t *damage) {
 	struct fx_texture *texture = fx_get_texture(wlr_texture);
 
-	if (texture->drm_format == DRM_FORMAT_INVALID) {
+	if (texture->drm_format == DRM_FORMAT_INVALID ||
+			fx_upload_is_ready(texture->fx_renderer, buffer)) {
 		return false;
 	}
 
@@ -288,7 +289,7 @@ static struct fx_texture *fx_texture_create(
 	return texture;
 }
 
-static struct wlr_texture *fx_texture_from_pixels(
+struct wlr_texture *fx_texture_from_pixels(
 		struct wlr_renderer *wlr_renderer,
 		uint32_t drm_format, uint32_t stride, uint32_t width,
 		uint32_t height, const void *data) {
@@ -407,6 +408,10 @@ static struct wlr_texture *fx_texture_from_dmabuf(
 struct wlr_texture *fx_texture_from_buffer(struct wlr_renderer *wlr_renderer,
 		struct wlr_buffer *buffer) {
 	struct fx_renderer *renderer = fx_get_renderer(wlr_renderer);
+	struct wlr_texture *uploaded = fx_upload_take(renderer, buffer);
+	if (uploaded != NULL) {
+		return uploaded;
+	}
 
 	void *data;
 	uint32_t format;
