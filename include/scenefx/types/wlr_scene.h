@@ -145,6 +145,12 @@ struct wlr_scene {
 		bool highlight_transparent_region;
 
 		struct blur_data blur_data;
+
+		// What's visible is yet to be worked out for: the nodes changed, and where
+		// they and those now gone or disabled were seen before
+		struct wl_array updated; // struct wlr_scene_node *, NULL once destroyed
+		pixman_region32_t update_damage;
+		struct wl_event_source *update_idle; // may be NULL
 	} WLR_PRIVATE;
 };
 

@@ -250,12 +250,28 @@ void wlr_scene_node_destroy(struct wlr_scene_node *node) {
 				&scene_tree->children, link) {
 			wlr_scene_node_destroy(child);
 		}
+
+		if (scene_tree == &scene->tree) {
+			if (scene->update_idle != NULL) {
+				wl_event_source_remove(scene->update_idle);
+			}
+			wl_array_release(&scene->updated);
+			wl_array_init(&scene->updated);
+			pixman_region32_fini(&scene->update_damage);
+		}
 	} else if (node->type == WLR_SCENE_NODE_BLUR) {
 		struct wlr_scene_blur *blur = wlr_scene_blur_from_node(node);
 		linked_node_destroy(&blur->transparency_mask_source);
 	}
 
 	assert(wl_list_empty(&node->events.destroy.listener_list));
+
+	struct wlr_scene_node **updated;
+	wl_array_for_each(updated, &scene->updated) {
+		if (*updated == node) {
+			*updated = NULL;
+		}
+	}
 
 	wl_list_remove(&node->link);
 	pixman_region32_fini(&node->visible);
@@ -297,6 +313,9 @@ struct wlr_scene *wlr_scene_create(void) {
 	scene->highlight_transparent_region = env_parse_bool("WLR_SCENE_HIGHLIGHT_TRANSPARENT_REGION");
 
 	scene->blur_data = blur_data_get_default();
+
+	wl_array_init(&scene->updated);
+	pixman_region32_init(&scene->update_damage);
 
 	return scene;
 }
@@ -1042,8 +1061,81 @@ static void scene_node_cleanup_when_disabled(struct wlr_scene_node *node,
 }
 
 /**
- * Updates the nodes visibility, xwayland restacking, send leave/enter events
- * and damages the screen. The damage region is used to not only damage the
+ * Works out what's visible, once for all that changed since the last time, and
+ * damages the outputs it changed on.
+ */
+static void scene_update(struct wlr_scene *scene) {
+	if (scene->updated.size == 0 && pixman_region32_empty(&scene->update_damage)) {
+		return;
+	}
+
+	// Listeners may change the scene again: what's past the NULL added here is for
+	// the next time
+	struct wlr_scene_node **end = wl_array_add(&scene->updated, sizeof(*end));
+	if (end == NULL) {
+		return;
+	}
+	*end = NULL;
+	size_t size = scene->updated.size;
+	size_t len = size / sizeof(*end);
+
+	pixman_region32_t damage, update_region;
+	pixman_region32_init(&damage);
+	pixman_region32_copy(&damage, &scene->update_damage);
+	pixman_region32_clear(&scene->update_damage);
+	pixman_region32_init(&update_region);
+	pixman_region32_copy(&update_region, &damage);
+
+	int x, y;
+	struct wlr_scene_node **nodes = scene->updated.data;
+	for (size_t i = 0; i < len; i++) {
+		if (nodes[i] != NULL && wlr_scene_node_coords(nodes[i], &x, &y)) {
+			scene_node_bounds(nodes[i], x, y, &update_region);
+		}
+	}
+
+	if (!pixman_region32_empty(&update_region)) {
+		scene_update_region(scene, &update_region);
+	}
+	pixman_region32_fini(&update_region);
+
+	nodes = scene->updated.data;
+	for (size_t i = 0; i < len; i++) {
+		if (nodes[i] != NULL && wlr_scene_node_coords(nodes[i], &x, &y)) {
+			scene_node_visibility(nodes[i], &damage);
+		}
+	}
+	scene->updated.size -= size;
+	memmove(nodes, nodes + len, scene->updated.size);
+
+	scene_damage_outputs(scene, &damage);
+	pixman_region32_fini(&damage);
+}
+
+static void scene_handle_update_idle(void *data) {
+	struct wlr_scene *scene = data;
+	scene->update_idle = NULL;
+	scene_update(scene);
+}
+
+/**
+ * Has scene_update() run before the next frame, or once the event loop is idle:
+ * a frame only comes if it finds that something visible changed.
+ */
+static void scene_schedule_update(struct wlr_scene *scene) {
+	if (scene->update_idle != NULL || wl_list_empty(&scene->outputs)) {
+		return;
+	}
+
+	struct wlr_scene_output *scene_output =
+		wl_container_of(scene->outputs.next, scene_output, link);
+	scene->update_idle = wl_event_loop_add_idle(scene_output->output->event_loop,
+		scene_handle_update_idle, scene);
+}
+
+/**
+ * Has scene_update() update the nodes visibility, xwayland restacking, send
+ * leave/enter events and damage the screen. The damage region is used to not only damage the
  * screen, but to direct the update logic to only update certain parts of the
  * screen and not the whole thing. If a NULL damage is given, the damage is
  * assumed to be the previous nodes visibility.
@@ -1065,10 +1157,9 @@ static void scene_node_update(struct wlr_scene_node *node,
 		// disabled.
 		if (damage) {
 			scene_node_cleanup_when_disabled(node, scene->restack_xwayland_surfaces, &scene->outputs);
-
-			scene_update_region(scene, damage);
-			scene_damage_outputs(scene, damage);
+			pixman_region32_union(&scene->update_damage, &scene->update_damage, damage);
 			pixman_region32_fini(damage);
+			scene_schedule_update(scene);
 		}
 
 		return;
@@ -1081,17 +1172,19 @@ static void scene_node_update(struct wlr_scene_node *node,
 		damage = &visible;
 	}
 
-	pixman_region32_t update_region;
-	pixman_region32_init(&update_region);
-	pixman_region32_copy(&update_region, damage);
-	scene_node_bounds(node, x, y, &update_region);
-
-	scene_update_region(scene, &update_region);
-	pixman_region32_fini(&update_region);
-
-	scene_node_visibility(node, damage);
-	scene_damage_outputs(scene, damage);
+	pixman_region32_union(&scene->update_damage, &scene->update_damage, damage);
 	pixman_region32_fini(damage);
+
+	// Its properties are mostly set one after another
+	struct wlr_scene_node **nodes = scene->updated.data;
+	size_t len = scene->updated.size / sizeof(*nodes);
+	if (len == 0 || nodes[len - 1] != node) {
+		struct wlr_scene_node **updated = wl_array_add(&scene->updated, sizeof(*updated));
+		if (updated != NULL) {
+			*updated = node;
+		}
+	}
+	scene_schedule_update(scene);
 }
 
 struct wlr_scene_rect *wlr_scene_rect_create(struct wlr_scene_tree *parent,
@@ -1820,16 +1913,7 @@ void wlr_scene_buffer_set_opaque_region(struct wlr_scene_buffer *scene_buffer,
 
 	pixman_region32_copy(&scene_buffer->opaque_region, region);
 
-	int x, y;
-	if (!wlr_scene_node_coords(&scene_buffer->node, &x, &y)) {
-		return;
-	}
-
-	pixman_region32_t update_region;
-	pixman_region32_init(&update_region);
-	scene_node_bounds(&scene_buffer->node, x, y, &update_region);
-	scene_update_region(scene_node_get_root(&scene_buffer->node), &update_region);
-	pixman_region32_fini(&update_region);
+	scene_node_update(&scene_buffer->node, NULL);
 }
 
 void wlr_scene_buffer_set_source_box(struct wlr_scene_buffer *scene_buffer,
@@ -2711,6 +2795,7 @@ static void scene_node_output_update(struct wlr_scene_node *node,
 
 static void scene_output_update_geometry(struct wlr_scene_output *scene_output,
 		bool force_update) {
+	scene_update(scene_output->scene);
 	scene_output_damage_whole(scene_output);
 
 	scene_node_output_update(&scene_output->scene->tree.node,
@@ -3218,6 +3303,8 @@ static enum scene_direct_scanout_result scene_entry_try_direct_scanout(
 }
 
 bool wlr_scene_output_needs_frame(struct wlr_scene_output *scene_output) {
+	scene_update(scene_output->scene);
+
 	return scene_output->output->needs_frame ||
 		!pixman_region32_empty(&scene_output->pending_commit_damage) ||
 		scene_output->gamma_lut_changed;
@@ -3467,6 +3554,8 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
 		// if the state is being disabled, do nothing.
 		return true;
 	}
+
+	scene_update(scene_output->scene);
 
 	struct wlr_output *output = scene_output->output;
 	enum wlr_scene_debug_damage_option debug_damage =
