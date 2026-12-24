@@ -536,10 +536,16 @@ static void scene_node_opaque_region(struct wlr_scene_node *node, int x, int y,
 	} else if (node->type == WLR_SCENE_NODE_SHADOW) {
 		// TODO: test & handle case of blur sigma = 0 and color[3] = 1?
 		return;
-	} else if (node->type == WLR_SCENE_NODE_OPTIMIZED_BLUR || node->type == WLR_SCENE_NODE_BLUR
-			|| node->type == WLR_SCENE_NODE_VIEW) {
-		// Always transparent
+	} else if (node->type == WLR_SCENE_NODE_OPTIMIZED_BLUR || node->type == WLR_SCENE_NODE_VIEW) {
 		return;
+	} else if (node->type == WLR_SCENE_NODE_BLUR) {
+		// Transparent, but for all of an optimized blur, which has the background in it
+		struct wlr_scene_blur *blur = wlr_scene_blur_from_node(node);
+		if (!blur->should_only_blur_bottom_layer || blur->alpha < 1.0f || blur->strength < 1.0f ||
+				blur->lens.depth > 0.0f || wlr_scene_blur_get_transparency_mask_source(blur) != NULL ||
+				!fx_corner_radii_is_empty(&blur->corners) || !wlr_box_empty(&blur->clipped_region.area)) {
+			return;
+		}
 	}
 
 	pixman_region32_fini(opaque);
