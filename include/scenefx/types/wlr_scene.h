@@ -65,6 +65,7 @@ enum wlr_scene_node_type {
 	WLR_SCENE_NODE_SHADOW,
 	WLR_SCENE_NODE_OPTIMIZED_BLUR,
 	WLR_SCENE_NODE_BLUR,
+	WLR_SCENE_NODE_VIEW,
 };
 
 /** A node is an object in the scene. */
@@ -151,6 +152,8 @@ struct wlr_scene {
 		struct wl_array updated; // struct wlr_scene_node *, NULL once destroyed
 		pixman_region32_t update_damage;
 		struct wl_event_source *update_idle; // may be NULL
+
+		struct wl_list views; // wlr_scene_view.link
 	} WLR_PRIVATE;
 };
 
@@ -194,6 +197,22 @@ struct wlr_scene_shadow {
 	float blur_sigma;
 
 	struct clipped_region clipped_region;
+};
+
+/** A scene-graph node displaying another tree */
+struct wlr_scene_view {
+	struct wlr_scene_node node;
+
+	struct wlr_scene_tree *source; // may be NULL
+	struct wlr_fbox source_box;
+	int width, height;
+	float opacity;
+	struct fx_corner_radii corners;
+
+	struct {
+		struct wl_list link; // wlr_scene.views
+		struct wl_listener source_destroy;
+	} WLR_PRIVATE;
 };
 
 struct wlr_scene_blur {
@@ -560,6 +579,8 @@ struct wlr_scene_rect *wlr_scene_rect_from_node(struct wlr_scene_node *node);
  */
 struct wlr_scene_shadow *wlr_scene_shadow_from_node(struct wlr_scene_node *node);
 
+struct wlr_scene_view *wlr_scene_view_from_node(struct wlr_scene_node *node);
+
 struct wlr_scene_blur *wlr_scene_blur_from_node(struct wlr_scene_node *node);
 
 /**
@@ -662,6 +683,34 @@ void wlr_scene_shadow_set_color(struct wlr_scene_shadow *shadow, const float col
  */
 void wlr_scene_shadow_set_clipped_region(struct wlr_scene_shadow *shadow,
 		struct clipped_region clipped_region);
+
+/**
+ * Add a node displaying another tree to the scene-graph, as large as it's set to
+ * be, and as it's drawn itself but for its blurs. The tree may be hidden, and is
+ * shown whatever its own position and clip are. Input passes through. The tree
+ * must not contain the view.
+ *
+ * Without a source, or once it's destroyed, nothing is shown.
+ */
+struct wlr_scene_view *wlr_scene_view_create(struct wlr_scene_tree *parent,
+		struct wlr_scene_tree *source);
+
+void wlr_scene_view_set_source(struct wlr_scene_view *view, struct wlr_scene_tree *source);
+
+/**
+ * Set the part of the tree that's shown, in the tree's coordinates. It's stretched
+ * to the size set with wlr_scene_view_set_dest_size().
+ */
+void wlr_scene_view_set_source_box(struct wlr_scene_view *view, const struct wlr_fbox *box);
+
+void wlr_scene_view_set_dest_size(struct wlr_scene_view *view, int width, int height);
+
+void wlr_scene_view_set_opacity(struct wlr_scene_view *view, float opacity);
+
+/**
+ * Round off the view's own corners. Buffers with corners of their own keep to those.
+ */
+void wlr_scene_view_set_corner_radii(struct wlr_scene_view *view, struct fx_corner_radii corners);
 
 /**
  * Add a node displaying a blur to the scene-graph.
