@@ -475,6 +475,67 @@ static pixman_region32_t create_corner_location_region(struct fx_corner_radii co
 }
 
 static void scene_node_opaque_region(struct wlr_scene_node *node, int x, int y,
+	pixman_region32_t *opaque);
+
+/** Adds what's opaque in a tree at x, y, in its own coordinates */
+static void scene_tree_opaque_region(struct wlr_scene_tree *tree, int x, int y,
+		pixman_region32_t *opaque) {
+	struct wlr_scene_node *child;
+	wl_list_for_each(child, &tree->children, link) {
+		if (!child->enabled) {
+			continue;
+		}
+
+		int cx = x + child->x, cy = y + child->y;
+		pixman_region32_t region;
+		pixman_region32_init(&region);
+		if (child->type == WLR_SCENE_NODE_TREE) {
+			struct wlr_scene_tree *child_tree = wlr_scene_tree_from_node(child);
+			scene_tree_opaque_region(child_tree, cx, cy, &region);
+			struct scene_tree_clip *clip = scene_tree_clip_get(child_tree);
+			if (clip != NULL && !wlr_box_empty(&clip->box)) {
+				pixman_region32_intersect_rect(&region, &region, cx + clip->box.x, cy + clip->box.y,
+					clip->box.width, clip->box.height);
+			}
+		} else if (child->type != WLR_SCENE_NODE_BLUR) {
+			scene_node_opaque_region(child, cx, cy, &region);
+		}
+		pixman_region32_union(opaque, opaque, &region);
+		pixman_region32_fini(&region);
+	}
+}
+
+static void scene_view_opaque_region(struct wlr_scene_view *view, int x, int y,
+		pixman_region32_t *opaque) {
+	const struct wlr_fbox *from = &view->source_box;
+	if (view->source == NULL || wlr_fbox_empty(from) || view->opacity < 1) {
+		return;
+	}
+
+	pixman_region32_t source;
+	pixman_region32_init(&source);
+	scene_tree_opaque_region(view->source, 0, 0, &source);
+
+	// A pixel only partly covered isn't opaque
+	double scale_x = view->width / from->width, scale_y = view->height / from->height;
+	int nrects;
+	const pixman_box32_t *rects = pixman_region32_rectangles(&source, &nrects);
+	for (int i = 0; i < nrects; i++) {
+		int x1 = ceil((rects[i].x1 - from->x) * scale_x), x2 = floor((rects[i].x2 - from->x) * scale_x);
+		int y1 = ceil((rects[i].y1 - from->y) * scale_y), y2 = floor((rects[i].y2 - from->y) * scale_y);
+		if (x2 > x1 && y2 > y1) {
+			pixman_region32_union_rect(opaque, opaque, x + x1, y + y1, x2 - x1, y2 - y1);
+		}
+	}
+	pixman_region32_fini(&source);
+
+	pixman_region32_intersect_rect(opaque, opaque, x, y, view->width, view->height);
+	pixman_region32_t corners = create_corner_location_region(view->corners, x, y, view->width, view->height);
+	pixman_region32_subtract(opaque, opaque, &corners);
+	pixman_region32_fini(&corners);
+}
+
+static void scene_node_opaque_region(struct wlr_scene_node *node, int x, int y,
 		pixman_region32_t *opaque) {
 	int width, height;
 	scene_node_get_size(node, &width, &height);
@@ -536,7 +597,10 @@ static void scene_node_opaque_region(struct wlr_scene_node *node, int x, int y,
 	} else if (node->type == WLR_SCENE_NODE_SHADOW) {
 		// TODO: test & handle case of blur sigma = 0 and color[3] = 1?
 		return;
-	} else if (node->type == WLR_SCENE_NODE_OPTIMIZED_BLUR || node->type == WLR_SCENE_NODE_VIEW) {
+	} else if (node->type == WLR_SCENE_NODE_OPTIMIZED_BLUR) {
+		return;
+	} else if (node->type == WLR_SCENE_NODE_VIEW) {
+		scene_view_opaque_region(wlr_scene_view_from_node(node), x, y, opaque);
 		return;
 	} else if (node->type == WLR_SCENE_NODE_BLUR) {
 		// Transparent, but for all of an optimized blur, which has the background in it
