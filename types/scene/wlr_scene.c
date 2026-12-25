@@ -867,6 +867,17 @@ static int scene_node_blur_size(struct wlr_scene_node *node) {
 			size = child_size > size ? child_size : size;
 		}
 		return size;
+	case WLR_SCENE_NODE_VIEW:;
+		struct wlr_scene_tree *source = wlr_scene_view_from_node(node)->source;
+		int view_size = 0;
+		if (source != NULL) {
+			// It's shown even if it's disabled itself
+			wl_list_for_each(child, &source->children, link) {
+				int child_size = scene_node_blur_size(child);
+				view_size = child_size > view_size ? child_size : view_size;
+			}
+		}
+		return view_size;
 	case WLR_SCENE_NODE_BLUR:;
 		struct wlr_scene_blur *blur = wlr_scene_blur_from_node(node);
 		blur_data = scene_blur_get_blur_data(blur);
@@ -2775,6 +2786,8 @@ static void scene_node_render(const struct render_list_entry *entry, int x, int 
 		wlr_box_transform(&light, &light, wlr_output_transform_invert(data->transform), 2, 2);
 
 		struct blur_data blur_data = scene_blur_get_blur_data(blur);
+		blur_data.radius *= fmin(view->scale_x, view->scale_y);
+		float blur_alpha = blur->alpha * view->opacity;
 
 		struct fx_render_blur_pass_options blur_options = {
 			.tex_options = {
@@ -2784,7 +2797,7 @@ static void scene_node_render(const struct render_list_entry *entry, int x, int 
 					.dst_box = dst_box,
 					.transform = mask_transform,
 					.clip = render_region,
-					.alpha = &blur->alpha,
+					.alpha = &blur_alpha,
 					.filter_mode = WLR_SCALE_FILTER_BILINEAR,
 					.blend_mode = WLR_RENDER_BLEND_MODE_PREMULTIPLIED,
 				},
@@ -2820,8 +2833,7 @@ static void scene_view_render_tree(struct wlr_scene_tree *tree, int x, int y,
 	struct wlr_scene_node *child;
 	wl_list_for_each(child, &tree->children, link) {
 		int cx = x + child->x, cy = y + child->y;
-		if (!child->enabled || child->type == WLR_SCENE_NODE_BLUR
-				|| child->type == WLR_SCENE_NODE_OPTIMIZED_BLUR) {
+		if (!child->enabled || child->type == WLR_SCENE_NODE_OPTIMIZED_BLUR) {
 			continue;
 		}
 		if (child->type != WLR_SCENE_NODE_TREE) {
@@ -3526,6 +3538,32 @@ bool wlr_scene_output_needs_frame(struct wlr_scene_output *scene_output) {
 		scene_output->gamma_lut_changed;
 }
 
+/** Has a view with blurs drawn anew as a whole if what's damaged reaches it */
+static void damage_blurred_view(struct wlr_scene_node *node,
+		struct fx_gles_render_pass *fx_pass, struct render_data *data) {
+	int size = node->type == WLR_SCENE_NODE_VIEW ? scene_node_blur_size(node) : 0;
+	if (size == 0) {
+		return;
+	}
+
+	pixman_region32_t seen, reached;
+	pixman_region32_init(&seen);
+	pixman_region32_init(&reached);
+	pixman_region32_copy(&seen, &node->visible);
+	pixman_region32_translate(&seen, -data->logical.x, -data->logical.y);
+	logical_to_buffer_coords(&seen, data, true);
+	wlr_region_expand(&reached, &data->damage, size);
+	pixman_region32_intersect(&reached, &reached, &seen);
+	if (!pixman_region32_empty(&reached)) {
+		fx_pass->has_blur = true;
+		pixman_region32_union(&data->damage, &data->damage, &seen);
+		pixman_region32_intersect_rect(&data->damage, &data->damage, 0, 0,
+			data->output->output->width, data->output->output->height);
+	}
+	pixman_region32_fini(&reached);
+	pixman_region32_fini(&seen);
+}
+
 static bool should_blur_node_extend_damage(struct wlr_scene_node *node,
 		struct fx_gles_render_pass *fx_pass, struct blur_data *blur_data) {
 	switch (node->type) {
@@ -3990,6 +4028,10 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
 	bool should_compensate_blur = false;
 	if (fx_render_pass_init_offscreen_buffers(render_pass, output)
 			&& pixman_region32_not_empty(&render_data.damage)) {
+		for (int i = 0; i < list_len; i++) {
+			damage_blurred_view(list_data[i].node, fx_pass, &render_data);
+		}
+
 		// Blur artifact prevention
 		// Note: Supports individual blur node blur_data
 		pixman_region32_t original_damage;

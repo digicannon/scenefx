@@ -686,9 +686,9 @@ void wlr_scene_shadow_set_clipped_region(struct wlr_scene_shadow *shadow,
 
 /**
  * Add a node displaying another tree to the scene-graph, as large as it's set to
- * be, and as it's drawn itself but for its blurs. The tree may be hidden, and is
- * shown whatever its own position and clip are. Input passes through. The tree
- * must not contain the view.
+ * be, and as it's drawn itself but for an optimized blur. The tree may be hidden,
+ * and is shown whatever its own position and clip are. Input passes through. The
+ * tree must not contain the view.
  *
  * Without a source, or once it's destroyed, nothing is shown.
  */
