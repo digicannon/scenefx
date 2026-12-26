@@ -42,8 +42,10 @@ struct fx_render_texture_options {
 	float ignore_alpha_threshold;
 
 	/* In buffer pixels, with lens_light the way to the light. Only for a
-	 * texture that covers the buffer, its shape clip_box and corners. */
+	 * texture that covers the buffer, its shape clip_box and corners, or
+	 * lens_shape if that has a bulge. */
 	struct fx_lens lens;
+	struct fx_lens_shape lens_shape;
 	float lens_light[2];
 };
 

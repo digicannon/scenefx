@@ -238,6 +238,8 @@ struct wlr_scene_blur {
 	/* Used in place of the scene's if has_blur_data is set */
 	struct blur_data blur_data;
 	bool has_blur_data;
+
+	struct fx_lens_shape lens_shape;
 };
 
 /** A scene-graph node telling SceneFX to render the optimized blur */
@@ -813,6 +815,11 @@ void wlr_scene_blur_set_clipped_region(struct wlr_scene_blur *blur,
  * supported with a transparency mask source.
  */
 void wlr_scene_blur_set_lens(struct wlr_scene_blur *blur, struct fx_lens lens);
+
+/**
+ * Sets the shape of the blur's lens within the blur, all of it by default.
+ */
+void wlr_scene_blur_set_lens_shape(struct wlr_scene_blur *blur, struct fx_lens_shape shape);
 
 /**
  * If this node represents a wlr_scene_optimized_blur node, that node will

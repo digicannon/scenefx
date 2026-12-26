@@ -1622,6 +1622,15 @@ void wlr_scene_blur_set_lens(struct wlr_scene_blur *blur, struct fx_lens lens) {
 	scene_node_update(&blur->node, NULL);
 }
 
+void wlr_scene_blur_set_lens_shape(struct wlr_scene_blur *blur, struct fx_lens_shape shape) {
+	if (memcmp(&blur->lens_shape, &shape, sizeof(shape)) == 0) {
+		return;
+	}
+
+	blur->lens_shape = shape;
+	scene_node_update(&blur->node, NULL);
+}
+
 void wlr_scene_blur_set_blur_data(struct wlr_scene_blur *blur,
 		const struct blur_data *blur_data) {
 	struct blur_data new_data = blur_data ? *blur_data : (struct blur_data){0};
@@ -2781,6 +2790,15 @@ static void scene_node_render(const struct render_list_entry *entry, int x, int 
 		transform_output_box(&blur_clipped_region_box, data);
 		fx_corner_radii_transform(node_transform, &blur_clipped_corners);
 
+		struct fx_lens_shape lens_shape = blur->lens_shape;
+		lens_shape.fillet *= scale;
+		struct wlr_box *lens_boxes[] = { &lens_shape.body, &lens_shape.bulge };
+		for (size_t i = 0; i < 2; i++) {
+			lens_boxes[i]->x += x;
+			lens_boxes[i]->y += y;
+			transform_output_box(lens_boxes[i], data);
+		}
+
 		// The light is at the output's top left, a corner of the box around 1, 1
 		struct wlr_box light = {0};
 		wlr_box_transform(&light, &light, wlr_output_transform_invert(data->transform), 2, 2);
@@ -2805,6 +2823,7 @@ static void scene_node_render(const struct render_list_entry *entry, int x, int 
 				.corners = fx_corner_radii_scale(blur_corners, scale),
 				.discard_transparent = false,
 				.lens = scene_blur_lens(blur, scale),
+				.lens_shape = lens_shape,
 				.lens_light = { light.x - 1, light.y - 1 },
 			},
 			.clipped_region = {

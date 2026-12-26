@@ -117,6 +117,9 @@ struct tex_shader {
 		GLint lens;
 		GLint lens_tint;
 		GLint lens_light;
+		GLint lens_body;
+		GLint lens_bulge;
+		GLint lens_fillet;
 	} effects;
 };
 

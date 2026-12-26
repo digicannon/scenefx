@@ -230,8 +230,8 @@ bool link_quad_round_program(struct quad_round_shader *shader, int32_t max_gradi
 
 bool link_tex_program(struct tex_shader *shader, enum fx_tex_shader_source source,
 		bool effects) {
-	GLchar frag_src_part[4096];
-	GLchar frag_src[8192];
+	GLchar frag_src_part[8192];
+	GLchar frag_src[12288];
 	snprintf(frag_src_part, sizeof(frag_src_part),
 		tex_frag_src, source, effects);
 	snprintf(frag_src, sizeof(frag_src),
@@ -273,6 +273,9 @@ bool link_tex_program(struct tex_shader *shader, enum fx_tex_shader_source sourc
 	shader->effects.lens = glGetUniformLocation(prog, "lens");
 	shader->effects.lens_tint = glGetUniformLocation(prog, "lens_tint");
 	shader->effects.lens_light = glGetUniformLocation(prog, "lens_light");
+	shader->effects.lens_body = glGetUniformLocation(prog, "lens_body");
+	shader->effects.lens_bulge = glGetUniformLocation(prog, "lens_bulge");
+	shader->effects.lens_fillet = glGetUniformLocation(prog, "lens_fillet");
 
 	return true;
 }

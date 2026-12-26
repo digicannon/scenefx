@@ -2,6 +2,7 @@
 #define SCENEFX_TYPES_FX_LENS_H
 
 #include <math.h>
+#include <wlr/util/box.h>
 
 /**
  * Bends what is seen through a box along its edges, tints it and lights the
@@ -21,6 +22,18 @@ struct fx_lens {
 	float rim;
 	/* The glass's own color, premultiplied. */
 	float tint[4];
+};
+
+/**
+ * The shape of a lens that is not all of its box: one piece of glass, a body
+ * with a bulge out of its side. Both have the box's corners and are relative to
+ * it. Without a bulge, the lens is all of its box.
+ */
+struct fx_lens_shape {
+	struct wlr_box body, bulge;
+	/* How large the inside corners between them are rounded, where there is
+	 * room. */
+	float fillet;
 };
 
 /** How far past a point the lens reads what is seen there from, rounded up. */

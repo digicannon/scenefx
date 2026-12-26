@@ -498,6 +498,13 @@ void fx_render_pass_add_texture(struct fx_gles_render_pass *pass,
 		glUniform4f(shader->effects.lens, lens->depth, lens->strength, lens->dispersion, lens->rim);
 		glUniform4fv(shader->effects.lens_tint, 1, lens->tint);
 		glUniform2fv(shader->effects.lens_light, 1, fx_options->lens_light);
+
+		const struct fx_lens_shape *shape = &fx_options->lens_shape;
+		const struct wlr_box *body = wlr_box_empty(&shape->bulge) ? clip_box : &shape->body;
+		glUniform4f(shader->effects.lens_body, body->x, body->y, body->width, body->height);
+		glUniform4f(shader->effects.lens_bulge, shape->bulge.x, shape->bulge.y,
+			shape->bulge.width, shape->bulge.height);
+		glUniform1f(shader->effects.lens_fillet, shape->fillet);
 	}
 
 	set_proj_matrix(shader->proj, pass->projection_matrix, &dst_box);
